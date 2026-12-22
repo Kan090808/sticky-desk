@@ -34,9 +34,15 @@ function bounds(piece: Piece) {
     ),
   );
 }
-const speedOf = ({ x, y, z }: R.Vector) => Math.hypot(x, y, z);
 const stepTime = 1 / 90;
+const gravity = 55;
 const paperHalf = 0.013;
+const paperGap = 0.002;
+// Papers keep the ambient membership bit. While dragged, a sheet switches to
+// its own bit and filters out other sheets so overlapping papers add no
+// friction or collision drag; heavy desk objects still collide normally.
+const PAPER_GROUPS = (0x0002 << 16) | 0xffff;
+const DRAGGED_PAPER_GROUPS = (0x0004 << 16) | 0xfffd;
 let initialized: Promise<void> | undefined;
 
 // Dimensions are in the local horizontal frame of each model. The bin's
@@ -123,7 +129,7 @@ function shapes(kind: Kind, s: number) {
 }
 
 export class DeskPhysics {
-  private readonly world = new R.World({ x: 0, y: -55, z: 0 });
+  private readonly world = new R.World({ x: 0, y: -gravity, z: 0 });
   private readonly pieces = new Map<string, Piece>();
   private readonly beforeDrag = new Map<
     Piece,
@@ -132,11 +138,10 @@ export class DeskPhysics {
   private halfWidth = 0;
   private halfDepth = 0;
   private enclosure?: R.RigidBody;
-  private grip?: { piece: Piece; target: Vector3 };
+  private grip?: { piece: Piece; target: Vector3; settling: boolean };
   private releaseTime = 0;
   private elapsed = 0;
   private active = true;
-  private stillTime = 0;
 
   static async create(width: number, depth: number) {
     await (initialized ??= R.init());
@@ -176,23 +181,30 @@ export class DeskPhysics {
           .setFriction(friction),
         this.enclosure,
       );
-    wall(0, -0.5, 0, w + 1, 0.5, d + 1, 0.48);
+    // The walls sit well outside the viewport; per-piece clamping keeps each
+    // footprint center within the desk edge so up to half may overhang.
+    const margin = 4;
+    wall(0, -0.5, 0, w + margin, 0.5, d + margin, 0.48);
     for (const sign of [-1, 1]) {
-      wall(sign * (w + 0.5), 5, 0, 0.5, 6, d + 1);
-      wall(0, 5, sign * (d + 0.5), w, 6, 0.5);
+      wall(sign * (w + margin + 0.5), 5, 0, 0.5, 6, d + margin);
+      wall(0, 5, sign * (d + margin + 0.5), w + margin, 6, 0.5);
     }
     for (const piece of this.pieces.values()) this.contain(piece);
     this.active = true;
   }
 
   private clamp(position: Vector3, box: Box3) {
+    // Keep the footprint center inside the visible desk rectangle. The
+    // bounding box center equals the rotated local footprint center.
+    const centerX = (box.min.x + box.max.x) / 2;
+    const centerZ = (box.min.z + box.max.z) / 2;
     position.x = Math.max(
-      -this.halfWidth - box.min.x,
-      Math.min(this.halfWidth - box.max.x, position.x),
+      -this.halfWidth - centerX,
+      Math.min(this.halfWidth - centerX, position.x),
     );
     position.z = Math.max(
-      -this.halfDepth - box.min.z,
-      Math.min(this.halfDepth - box.max.z, position.z),
+      -this.halfDepth - centerZ,
+      Math.min(this.halfDepth - centerZ, position.z),
     );
     return position;
   }
@@ -236,8 +248,13 @@ export class DeskPhysics {
         .setLinearDamping(0.7)
         .setAngularDamping(1.65),
     );
-    for (const shape of shapes(kind, scale))
-      this.world.createCollider(shape.setRestitution(0.045), body);
+    for (const shape of shapes(kind, scale)) {
+      const collider = this.world.createCollider(
+        shape.setRestitution(0.045),
+        body,
+      );
+      if (kind === "paper") collider.setCollisionGroups(PAPER_GROUPS);
+    }
     const piece = { body, kind, object, scale, righting: false };
     this.contain(piece, fallen);
     this.pieces.set(id, piece);
@@ -251,6 +268,18 @@ export class DeskPhysics {
     this.beforeDrag.delete(piece);
     this.world.removeRigidBody(piece.body);
     this.pieces.delete(id);
+    this.active = true;
+  }
+
+  setQuaternion(id: string, quaternion: Quaternion) {
+    const piece = this.pieces.get(id);
+    if (!piece) return;
+    piece.body.setRotation(quaternion, true);
+    piece.object.quaternion.copy(quaternion).normalize();
+    piece.body.setAngvel(zero, true);
+    piece.body.wakeUp();
+    this.contain(piece);
+    this.sync(piece);
     this.active = true;
   }
 
@@ -279,12 +308,27 @@ export class DeskPhysics {
           q: item.body.rotation(),
         });
     }
-    const y = lift + (piece.kind === "paper" ? paperHalf * piece.scale : 0);
-    if (!this.grip && piece.kind === "paper")
+    let y = lift + (piece.kind === "paper" ? paperHalf * piece.scale : 0);
+    if (piece.kind === "paper") {
+      let top = -Infinity;
+      for (const other of this.pieces.values()) {
+        if (other === piece || other.kind !== "paper") continue;
+        top = Math.max(
+          top,
+          other.body.translation().y + paperHalf * other.scale,
+        );
+      }
+      if (top > -Infinity)
+        y = Math.max(y, top + paperHalf * piece.scale + 0.035);
+    }
+    if (!this.grip && piece.kind === "paper") {
       piece.body.collider(0).setFriction(0.055);
+      piece.body.collider(0).setCollisionGroups(DRAGGED_PAPER_GROUPS);
+    }
     this.grip = {
       piece,
       target: this.clamp(new Vector3(x, y, z), bounds(piece)),
+      settling: false,
     };
     this.active = true;
   }
@@ -296,6 +340,66 @@ export class DeskPhysics {
     // remaining path through the solver, then brake instead of throwing.
     this.releaseTime = 0.65;
     this.beforeDrag.clear();
+    if (piece.kind === "paper") {
+      // Let the sheet glide over to its drop point and down onto the highest
+      // supporting surface there. Restoring sheet-sheet collisions only at
+      // rest height keeps the released sheet on top of any stack instead of
+      // free-falling between layers or tunnelling through them.
+      const target = this.grip!.target;
+      target.y = this.restingHeight(piece, target.x, target.z);
+      this.grip!.settling = true;
+      this.releaseTime = 1.5;
+    }
+  }
+
+  private overlapsPaper(piece: Piece, x: number, z: number, other: Piece) {
+    const axes = (q: Quaternion) => [
+      new Vector3(1, 0, 0).applyQuaternion(q),
+      new Vector3(0, 0, 1).applyQuaternion(q),
+    ];
+    const [aX, aZ] = axes(piece.object.quaternion);
+    const [bX, bZ] = axes(other.object.quaternion);
+    const dx = other.object.position.x - x;
+    const dz = other.object.position.z - z;
+    const aExtent = [1.6 * piece.scale, 1.35 * piece.scale];
+    const bExtent = [1.6 * other.scale, 1.35 * other.scale];
+    for (const axis of [aX, aZ, bX, bZ]) {
+      const length = Math.hypot(axis.x, axis.z) || 1;
+      const nx = axis.x / length,
+        nz = axis.z / length;
+      const distance = Math.abs(dx * nx + dz * nz);
+      const radiusA =
+        aExtent[0] * Math.abs(aX.x * nx + aX.z * nz) +
+        aExtent[1] * Math.abs(aZ.x * nx + aZ.z * nz);
+      const radiusB =
+        bExtent[0] * Math.abs(bX.x * nx + bX.z * nz) +
+        bExtent[1] * Math.abs(bZ.x * nx + bZ.z * nz);
+      if (distance >= radiusA + radiusB - 0.005) return false;
+    }
+    return true;
+  }
+
+  private restingHeight(piece: Piece, x: number, z: number) {
+    let support = 0;
+    const hit = this.world.castRay(
+      new R.Ray({ x, y: 20, z }, { x: 0, y: -1, z: 0 }),
+      40,
+      true,
+      undefined,
+      undefined,
+      undefined,
+      piece.body,
+    );
+    if (hit) support = 20 - hit.timeOfImpact;
+    for (const other of this.pieces.values()) {
+      if (other === piece || other.kind !== "paper") continue;
+      if (!this.overlapsPaper(piece, x, z, other)) continue;
+      support = Math.max(
+        support,
+        other.body.translation().y + paperHalf * other.scale,
+      );
+    }
+    return support + paperHalf * piece.scale + paperGap;
   }
 
   cancel() {
@@ -311,8 +415,11 @@ export class DeskPhysics {
 
   private clearGrip() {
     this.beforeDrag.clear();
-    if (this.grip?.piece.kind === "paper")
-      this.grip.piece.body.collider(0).setFriction(0.31);
+    if (this.grip?.piece.kind === "paper") {
+      const collider = this.grip.piece.body.collider(0);
+      collider.setFriction(0.31);
+      collider.setCollisionGroups(PAPER_GROUPS);
+    }
     this.releaseTime = 0;
     this.grip = undefined;
   }
@@ -341,6 +448,13 @@ export class DeskPhysics {
         parent.translation().y < piece.body.translation().y - 0.05
       )
         return;
+      let upper: Piece | undefined;
+      for (const candidate of this.pieces.values())
+        if (candidate.body === parent) {
+          upper = candidate;
+          break;
+        }
+      if (upper?.kind === "paper") return;
       const contact = surface.contactCollider(other, 0.005);
       if (!contact || contact.normal1.y <= 0.6) return;
       contacts?.push(other);
@@ -401,6 +515,28 @@ export class DeskPhysics {
     body.setLinvel(velocity, true);
   }
 
+  private settle(piece: Piece, target: Vector3) {
+    const body = piece.body;
+    const p = body.translation();
+    const dx = target.x - p.x,
+      dz = target.z - p.z;
+    const horizontal = Math.hypot(dx, dz);
+    let vy = gravity * stepTime;
+    if (horizontal <= 0.05) {
+      const dy = target.y - p.y;
+      const desired = Math.max(-6, Math.min(16, dy * 18));
+      vy += desired;
+    }
+    body.setLinvel(
+      {
+        x: Math.max(-20, Math.min(20, dx * 26)),
+        y: vy,
+        z: Math.max(-20, Math.min(20, dz * 26)),
+      },
+      true,
+    );
+  }
+
   private right(piece: Piece) {
     const body = piece.body;
     const axis = up.clone().applyQuaternion(body.rotation());
@@ -429,40 +565,68 @@ export class DeskPhysics {
     while (this.elapsed >= stepTime) {
       this.elapsed -= stepTime;
       if (this.grip) {
-        const { piece, target } = this.grip;
+        const { piece, target, settling } = this.grip;
         const p = piece.body.translation();
+        const horizontal = Math.hypot(p.x - target.x, p.z - target.z);
+        const reached = settling
+          ? horizontal < 0.03 && Math.abs(p.y - target.y) < 0.02
+          : horizontal < 0.035;
         if (
           this.releaseTime > 0 &&
-          ((this.releaseTime -= stepTime) <= 0 ||
-            Math.hypot(p.x - target.x, p.z - target.z) < 0.035)
+          ((this.releaseTime -= stepTime) <= 0 || reached)
         ) {
           piece.body.setLinvel(zero, true);
+          piece.body.setAngvel(zero, true);
+          if (settling && piece.kind === "paper") {
+            const rested = this.releaseTime > 0;
+            const x = rested ? target.x : p.x;
+            const z = rested ? target.z : p.z;
+            piece.body.setTranslation(
+              {
+                x,
+                y: rested ? target.y : this.restingHeight(piece, x, z),
+                z,
+              },
+              true,
+            );
+          }
           this.clearGrip();
-        } else this.drive(piece, target);
+        } else if (settling) this.settle(piece, target);
+        else this.drive(piece, target);
       }
       for (const piece of this.pieces.values())
         if (piece.righting) this.right(piece);
       this.world.step();
+      // Rapier sleeps settled islands itself. Forcing bodies to sleep by hand
+      // can leave contact islands desynchronised: a sleeping sheet later
+      // wakes without a floor contact and sinks through the desk.
       this.active = !!this.grip;
-      let still = !this.grip;
       for (const piece of this.pieces.values()) {
         const body = piece.body;
-        if (piece.righting || !body.isSleeping()) this.active = true;
+        const t = body.translation();
+        const box = bounds(piece);
+        const clamped = this.clamp(
+          new Vector3(t.x, t.y, t.z),
+          box,
+        );
         if (
-          piece.righting ||
-          (!body.isSleeping() &&
-            (speedOf(body.linvel()) > 0.35 || speedOf(body.angvel()) > 0.14))
-        )
-          still = false;
+          Math.abs(clamped.x - t.x) > 1e-6 ||
+          Math.abs(clamped.z - t.z) > 1e-6
+        ) {
+          const awake = !body.isSleeping();
+          const v = body.linvel();
+          body.setTranslation(clamped, awake);
+          body.setLinvel(
+            {
+              x: clamped.x !== t.x ? 0 : v.x,
+              y: v.y,
+              z: clamped.z !== t.z ? 0 : v.z,
+            },
+            awake,
+          );
+        }
+        if (piece.righting || !body.isSleeping()) this.active = true;
         this.sync(piece);
-      }
-      // Damp the last submillimetre solver jitter under heavy loads. Sleep
-      // the entire connected scene only after all bodies have settled.
-      this.stillTime = still ? this.stillTime + stepTime : 0;
-      if (this.stillTime > 0.35) {
-        for (const { body } of this.pieces.values()) body.sleep();
-        this.active = false;
-        this.stillTime = 0;
       }
     }
     return true;

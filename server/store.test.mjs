@@ -518,6 +518,26 @@ test("3D placements survive reopening and synchronize only desk note coordinates
   assert.deepEqual(store.getSettings().poses, { trash: fallen });
 });
 
+test("rotating a desk note updates its angle and the pose yaw without losing its position", (t) => {
+  const { open } = fixture(t);
+  const store = open();
+  const note = store.createNote({ content: "turn" });
+  const pose = {
+    position: [3.1, 0.026, -2.4],
+    rotation: [0, 0, 0, 1],
+    fallen: false,
+  };
+  store.updatePoses({ [note.id]: pose });
+  const turned = store.updateNote(note.id, { rotation: 90 });
+  assert.equal(turned.rotation, 90);
+  const saved = store.getSettings().poses[note.id];
+  assert.deepEqual(saved.position, pose.position);
+  assert.ok(Math.abs(saved.rotation[1] - Math.sin(Math.PI / 4)) < 1e-9);
+  assert.ok(Math.abs(saved.rotation[3] - Math.cos(Math.PI / 4)) < 1e-9);
+  store.updateNote(note.id, { x: 0.25 });
+  assert.equal(store.getSettings().poses, undefined);
+});
+
 test("stale pose batches skip stored and missing papers without changing retention", (t) => {
   const { open, advance } = fixture(t);
   const store = open();

@@ -100,3 +100,55 @@
   outline: 2px solid rgb(245 222 151 / 75%);
   outline-offset: 2px;
 }
+
+.desk-rotate-handle {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  transform: translate(-50%, -50%);
+  border: 1px solid rgb(112 99 66 / 28%);
+  border-radius: 50%;
+  background: rgb(255 248 222 / 94%);
+  box-shadow:
+    0 3px 10px rgb(45 36 18 / 24%),
+    inset 0 1px rgb(255 255 255 / 75%);
+  color: #56513f;
+  opacity: 0;
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    opacity 120ms ease,
+    transform 120ms ease,
+    background 120ms ease;
+}
+.desk-rotate-handle[hidden] {
+  display: none;
+}
+.desk-rotate-handle.is-visible {
+  opacity: 1;
+}
+.desk-rotate-handle:hover,
+.desk-rotate-handle:focus-visible {
+  background: #fffdf3;
+  color: #3e4a35;
+  border-color: rgb(117 133 89 / 70%);
+  outline: 2px solid #e9d394;
+  outline-offset: 3px;
+}
+.desk-rotate-handle:active {
+  cursor: grabbing;
+  transform: translate(-50%, -50%) scale(0.94);
+}
+@media (pointer: coarse) {
+  .desk-rotate-handle {
+    width: 44px;
+    height: 44px;
+  }
+}

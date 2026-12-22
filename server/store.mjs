@@ -236,6 +236,7 @@ export function createStore({
   const readLayout = db.prepare("SELECT name, x, y FROM desk_objects");
   const readPoses = db.prepare("SELECT id, pose FROM desk_poses");
   const removePose = db.prepare("DELETE FROM desk_poses WHERE id = ?");
+  const readPose = db.prepare("SELECT pose FROM desk_poses WHERE id = ?");
   const savePose = db.prepare(
     "INSERT INTO desk_poses (id, pose) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET pose = excluded.pose",
   );
@@ -350,9 +351,10 @@ export function createStore({
         const timestamp = new Date(now()).toISOString();
         const fields = Object.keys(patch);
         const values = Object.values(patch);
-        if (
-          fields.some((key) => ["location", "x", "y", "rotation"].includes(key))
-        ) {
+        const clearsPose = fields.some((key) =>
+          ["location", "x", "y"].includes(key),
+        );
+        if (clearsPose) {
           removePose.run(id);
         }
         if (
@@ -368,6 +370,17 @@ export function createStore({
         db.prepare(
           `UPDATE notes SET ${fields.map((field) => `${field} = ?`).join(", ")} WHERE id = ?`,
         ).run(...values, id);
+        // A paper's yaw lives on the note; keep an existing settled pose's
+        // yaw in step without discarding its world position or stack height.
+        if (!clearsPose && Object.hasOwn(patch, "rotation")) {
+          const saved = readPose.get(id);
+          if (saved) {
+            const pose = JSON.parse(saved.pose);
+            const half = (patch.rotation * Math.PI) / 360;
+            pose.rotation = [0, Math.sin(half), 0, Math.cos(half)];
+            savePose.run(id, JSON.stringify(pose));
+          }
+        }
         return requireNote(id);
       });
     },

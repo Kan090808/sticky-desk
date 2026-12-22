@@ -19,11 +19,15 @@ type Options = {
     y: number;
   }) => Promise<string | undefined>;
   onToggleLamp: () => void;
+  onRotateNote: (id: string, rotation: number) => void;
   savePoses: (poses: Poses) => void;
   onObjectDragChange: (dragging: boolean) => void;
   onError?: (message: string) => void;
 };
+type RotateTarget = { kind: "paper" | "object"; id: string };
 const PAPER_Y = 0.013;
+const YAW_AXIS = new THREE.Vector3(0, 1, 0);
+const SNAP = Math.PI / 12;
 /** Fixed physical desktop. Coordinates describe paper centers, not their upper-left corners. */
 export class DeskScene {
   private readonly scene = new THREE.Scene();
@@ -50,6 +54,21 @@ export class DeskScene {
   private readonly buttons = new Map<Container, HTMLButtonElement>();
   private readonly papers = new Map<string, Paper>();
   private draggingNote: string | null = null;
+  private readonly rotateHandle = document.createElement("button");
+  private hoverTarget: RotateTarget | null = null;
+  private focusTarget: RotateTarget | null = null;
+  private rotateGesture: {
+    target: RotateTarget;
+    pointerId: number;
+    centerX: number;
+    centerY: number;
+    startX: number;
+    startY: number;
+    startAngle: number;
+    startYaw: number;
+    startQuaternion: THREE.Quaternion;
+    moved: boolean;
+  } | null = null;
   private readonly textures = new Map<Theme, THREE.CanvasTexture>();
   private readonly topMaterial = new THREE.MeshStandardMaterial({
     roughness: 0.78,
@@ -77,6 +96,7 @@ export class DeskScene {
   } | null = null;
   private suppressClick = false;
   private readonly dropping = new Set<string>();
+  private readonly pendingWrinkles = new Map<string, number>();
   private foregroundNote: string | null = null;
   setForeground(id: string | null, folderOpen: boolean) {
     // Leave the body's visibility flag to physics so an open folder is
@@ -296,11 +316,62 @@ export class DeskScene {
       this.requestRender();
     });
     this.labels.append(this.lampHandle);
+    this.rotateHandle.type = "button";
+    this.rotateHandle.className = "desk-rotate-handle";
+    this.rotateHandle.hidden = true;
+    this.rotateHandle.setAttribute("aria-label", "旋轉紙條或桌上物件");
+    this.rotateHandle.setAttribute(
+      "aria-description",
+      "拖曳把手繞中心旋轉，按住 Shift 以 15 度為間距吸附；雙擊或按 0 歸零，方向鍵可逐步旋轉。",
+    );
+    this.rotateHandle.title = "拖曳旋轉（Shift 吸附 15°）；雙擊或按 0 歸零";
+    this.rotateHandle.innerHTML =
+      '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 4v7h-7"/></svg>';
+    this.rotateHandle.addEventListener("pointerdown", this.beginRotate);
+    this.rotateHandle.addEventListener("pointermove", this.moveRotate);
+    this.rotateHandle.addEventListener("pointerup", (event) =>
+      this.endRotate(event, false),
+    );
+    this.rotateHandle.addEventListener("pointercancel", (event) =>
+      this.endRotate(event, true),
+    );
+    this.rotateHandle.addEventListener("lostpointercapture", (event) =>
+      this.endRotate(event, true),
+    );
+    this.rotateHandle.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    this.rotateHandle.addEventListener("dblclick", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (this.rotateGesture) return;
+      const target = this.currentRotateTarget();
+      if (target) this.resetRotation(target);
+    });
+    this.rotateHandle.addEventListener("keydown", this.rotateByKey);
+    this.labels.append(this.rotateHandle);
     this.setTheme("oak");
     const signal = this.listeners.signal;
     window.addEventListener("keydown", this.peek, { signal });
     window.addEventListener("keyup", this.peek, { signal });
+    window.addEventListener("keydown", this.resetByKey, { signal });
     window.addEventListener("blur", this.hidePeek, { signal });
+    this.host.addEventListener("pointermove", this.updateRotateHover, {
+      signal,
+    });
+    this.host.addEventListener(
+      "pointerleave",
+      () => {
+        if (this.hoverTarget) {
+          this.hoverTarget = null;
+          this.requestRender();
+        }
+      },
+      { signal },
+    );
+    this.host.addEventListener("focusin", this.onFocusIn, { signal });
+    this.host.addEventListener("focusout", this.onFocusOut, { signal });
     for (const type of ["pointerdown", "click", "dblclick"])
       this.host.addEventListener(type, this.routeHit, {
         capture: true,
@@ -370,6 +441,11 @@ export class DeskScene {
         paper = new Paper(element);
         this.papers.set(id, paper);
         this.scene.add(paper.object);
+        const wrinkle = this.pendingWrinkles.get(id);
+        if (wrinkle) {
+          paper.setWrinkled(wrinkle);
+          this.pendingWrinkles.delete(id);
+        }
         const x = (this.deskWidth-3.2) * (note.x - 0.5),
           z = (this.deskDepth-2.7) * (note.y - 0.5);
         const released = this.dropping.delete(id);
@@ -518,6 +594,376 @@ export class DeskScene {
     this.requestRender();
   }
 
+  private targetExists(target: RotateTarget) {
+    return target.kind === "paper"
+      ? this.papers.has(target.id)
+      : this.bodies.has(target.id) &&
+          (DESK_OBJECTS as readonly string[]).includes(target.id);
+  }
+
+  private currentRotateTarget(): RotateTarget | null {
+    if (this.rotateGesture) return this.rotateGesture.target;
+    if (this.draggingNote || this.objectGesture || this.lampGesture) return null;
+    if (this.hoverTarget && this.targetExists(this.hoverTarget))
+      return this.hoverTarget;
+    if (this.focusTarget && this.targetExists(this.focusTarget))
+      return this.focusTarget;
+    return null;
+  }
+
+  private targetObject(target: RotateTarget): THREE.Object3D {
+    return target.kind === "paper"
+      ? this.papers.get(target.id)!.object
+      : this.objectGroup(target.id as DeskObject);
+  }
+
+  private pickRotateTarget(
+    clientX: number,
+    clientY: number,
+  ): RotateTarget | null {
+    const rect = this.host.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    this.cursor.set(
+      ((clientX - rect.left) * 2) / rect.width - 1,
+      1 - ((clientY - rect.top) * 2) / rect.height,
+    );
+    this.raycaster.setFromCamera(this.cursor, this.camera);
+    const roots = [...this.bodies.values()].filter((obj) => obj.visible);
+    const hit = this.raycaster.intersectObjects(roots, true)[0];
+    if (!hit) return null;
+    let obj = hit.object;
+    while (obj.parent && obj.parent !== this.scene) obj = obj.parent;
+    for (const [id, body] of this.bodies)
+      if (body === obj)
+        return this.papers.has(id)
+          ? { kind: "paper", id }
+          : { kind: "object", id };
+    return null;
+  }
+
+  private updateRotateHover = (event: PointerEvent) => {
+    if (
+      this.rotateGesture ||
+      this.draggingNote ||
+      this.objectGesture ||
+      this.lampGesture
+    )
+      return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest?.(".desk-rotate-handle")) return;
+    const next = this.pickRotateTarget(event.clientX, event.clientY);
+    if (
+      next?.kind === this.hoverTarget?.kind &&
+      next?.id === this.hoverTarget?.id
+    )
+      return;
+    this.hoverTarget = next;
+    this.requestRender();
+  };
+
+  private targetFromElement(element: EventTarget | null): RotateTarget | null {
+    if (!(element instanceof HTMLElement)) return null;
+    if (element === this.rotateHandle || element === this.lampHandle)
+      return null;
+    const surface = element.closest<HTMLElement>(".desk-note-surface");
+    if (surface) {
+      const id = surface.dataset.noteId;
+      if (id && this.papers.has(id)) return { kind: "paper", id };
+    }
+    const button = element.closest("button");
+    if (!button) return null;
+    for (const [id, candidate] of this.buttons)
+      if (candidate === button) return { kind: "object", id };
+    for (const [action, candidate] of this.actionButtons)
+      if (candidate === button)
+        return {
+          kind: "object",
+          id: action === "create" ? "stationery" : "lamp",
+        };
+    return null;
+  }
+
+  private onFocusIn = (event: FocusEvent) => {
+    if (event.target === this.rotateHandle) return;
+    const target = this.targetFromElement(event.target);
+    if (!target) return;
+    this.focusTarget = target;
+    this.requestRender();
+  };
+
+  private onFocusOut = (event: FocusEvent) => {
+    const next = event.relatedTarget;
+    if (next === this.rotateHandle) return;
+    if (this.targetFromElement(next)) return;
+    if (event.target === this.rotateHandle) {
+      this.focusTarget = null;
+      this.requestRender();
+      return;
+    }
+    const target = this.targetFromElement(event.target);
+    if (
+      target &&
+      target.kind === this.focusTarget?.kind &&
+      target.id === this.focusTarget?.id
+    ) {
+      this.focusTarget = null;
+      this.requestRender();
+    }
+  };
+
+  private clientPoint(position: THREE.Vector3) {
+    const rect = this.host.getBoundingClientRect();
+    const p = this.projected.copy(position).project(this.camera);
+    return {
+      x: rect.left + ((p.x + 1) * rect.width) / 2,
+      y: rect.top + ((1 - p.y) * rect.height) / 2,
+    };
+  }
+
+  private yawOf(quaternion: THREE.Quaternion) {
+    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(quaternion);
+    return Math.atan2(forward.x, forward.z);
+  }
+
+  private quaternionAtYaw(
+    start: THREE.Quaternion,
+    startYaw: number,
+    yaw: number,
+  ) {
+    const tilt = new THREE.Quaternion()
+      .setFromAxisAngle(YAW_AXIS, -startYaw)
+      .multiply(start);
+    return new THREE.Quaternion().setFromAxisAngle(YAW_AXIS, yaw).multiply(tilt);
+  }
+
+  private setTargetQuaternion(target: RotateTarget, quaternion: THREE.Quaternion) {
+    const obj = this.targetObject(target);
+    if (this.physics) this.physics.setQuaternion(target.id, quaternion);
+    else obj.quaternion.copy(quaternion).normalize();
+    this.requestRender();
+  }
+
+  private rotationDegrees(obj: THREE.Object3D) {
+    const degrees = THREE.MathUtils.radToDeg(this.yawOf(obj.quaternion));
+    const normalized = ((degrees + 180) % 360 + 360) % 360 - 180;
+    return Math.abs(normalized) < 0.05 ? 0 : Math.round(normalized * 10) / 10;
+  }
+
+  private commitRotation(target: RotateTarget) {
+    this.dirty = true;
+    if (target.kind === "paper")
+      this.options.onRotateNote(
+        target.id,
+        this.rotationDegrees(this.papers.get(target.id)!.object),
+      );
+  }
+
+  private beginRotate = (event: PointerEvent) => {
+    if (
+      event.button !== 0 ||
+      this.rotateGesture ||
+      this.objectGesture ||
+      this.lampGesture ||
+      this.draggingNote ||
+      !this.physics
+    )
+      return;
+    const target = this.currentRotateTarget();
+    if (!target) return;
+    const obj = this.targetObject(target);
+    const center = this.clientPoint(obj.position);
+    event.stopPropagation();
+    this.rotateHandle.focus({ preventScroll: true });
+    this.rotateHandle.setPointerCapture(event.pointerId);
+    const startQuaternion = obj.quaternion.clone();
+    this.rotateGesture = {
+      target,
+      pointerId: event.pointerId,
+      centerX: center.x,
+      centerY: center.y,
+      startX: event.clientX,
+      startY: event.clientY,
+      startAngle: Math.atan2(
+        event.clientY - center.y,
+        event.clientX - center.x,
+      ),
+      startYaw: this.yawOf(startQuaternion),
+      startQuaternion,
+      moved: false,
+    };
+    this.options.onObjectDragChange(true);
+  };
+
+  private moveRotate = (event: PointerEvent) => {
+    const gesture = this.rotateGesture;
+    if (!gesture || event.pointerId !== gesture.pointerId) return;
+    if (
+      !gesture.moved &&
+      Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) <
+        3
+    )
+      return;
+    const angle = Math.atan2(
+      event.clientY - gesture.centerY,
+      event.clientX - gesture.centerX,
+    );
+    let yaw = gesture.startYaw - (angle - gesture.startAngle);
+    if (event.shiftKey) yaw = Math.round(yaw / SNAP) * SNAP;
+    gesture.moved = true;
+    this.suppressClick = true;
+    this.setTargetQuaternion(
+      gesture.target,
+      this.quaternionAtYaw(gesture.startQuaternion, gesture.startYaw, yaw),
+    );
+  };
+
+  private endRotate(event: PointerEvent, cancel: boolean) {
+    const gesture = this.rotateGesture;
+    if (!gesture || event.pointerId !== gesture.pointerId) return;
+    if (!cancel) this.moveRotate(event);
+    this.rotateGesture = null;
+    if (this.rotateHandle.hasPointerCapture(gesture.pointerId))
+      this.rotateHandle.releasePointerCapture(gesture.pointerId);
+    if (cancel) {
+      if (gesture.moved)
+        this.setTargetQuaternion(gesture.target, gesture.startQuaternion);
+    } else if (gesture.moved) {
+      this.hoverTarget = gesture.target;
+      this.commitRotation(gesture.target);
+    }
+    this.options.onObjectDragChange(false);
+    this.requestRender();
+  }
+
+  private resetRotation(target: RotateTarget) {
+    const obj = this.targetObject(target);
+    const quaternion =
+      target.kind === "paper"
+        ? new THREE.Quaternion()
+        : new THREE.Quaternion()
+            .setFromAxisAngle(YAW_AXIS, -this.yawOf(obj.quaternion))
+            .multiply(obj.quaternion);
+    this.setTargetQuaternion(target, quaternion);
+    this.commitRotation(target);
+  }
+
+  private rotateByKey = (event: KeyboardEvent) => {
+    if (this.objectGesture || this.lampGesture || this.draggingNote || this.rotateGesture)
+      return;
+    const target = this.currentRotateTarget();
+    if (!target) return;
+    if (event.key === "0" || event.code === "Digit0" || event.code === "Numpad0") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.resetRotation(target);
+      return;
+    }
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    event.stopPropagation();
+    const step = THREE.MathUtils.degToRad(
+      event.shiftKey ? 1 : 15,
+    ) * (event.key === "ArrowLeft" ? 1 : -1);
+    const obj = this.targetObject(target);
+    const next = new THREE.Quaternion()
+      .setFromAxisAngle(YAW_AXIS, step)
+      .multiply(obj.quaternion);
+    this.setTargetQuaternion(target, next);
+    this.commitRotation(target);
+  };
+
+  private resetByKey = (event: KeyboardEvent) => {
+    if (event.defaultPrevented) return;
+    const reset =
+      event.key === "0" || event.code === "Digit0" || event.code === "Numpad0";
+    const arrow =
+      event.key === "ArrowLeft" || event.key === "ArrowRight";
+    if (!reset && !arrow) return;
+    if (
+      event.metaKey ||
+      event.ctrlKey ||
+      event.altKey ||
+      document.querySelector('dialog[open],[role="dialog"]') ||
+      event.target instanceof HTMLInputElement ||
+      event.target instanceof HTMLTextAreaElement ||
+      (event.target instanceof HTMLElement && event.target.isContentEditable)
+    )
+      return;
+    if (
+      this.rotateGesture ||
+      this.draggingNote ||
+      this.objectGesture ||
+      this.lampGesture
+    )
+      return;
+    if (reset) {
+      if (event.repeat) return;
+      const target = this.currentRotateTarget();
+      if (!target) return;
+      event.preventDefault();
+      this.resetRotation(target);
+      return;
+    }
+    const target = this.focusTarget;
+    if (!target || !this.targetExists(target)) return;
+    event.preventDefault();
+    const step =
+      THREE.MathUtils.degToRad(event.shiftKey ? 1 : 15) *
+      (event.key === "ArrowLeft" ? 1 : -1);
+    const obj = this.targetObject(target);
+    this.setTargetQuaternion(
+      target,
+      new THREE.Quaternion()
+        .setFromAxisAngle(YAW_AXIS, step)
+        .multiply(obj.quaternion),
+    );
+    this.commitRotation(target);
+  };
+
+  private rotateAnchor(target: RotateTarget) {
+    if (target.kind === "paper") return new THREE.Vector3(1.48, 0.2, 0);
+    switch (target.id as DeskObject) {
+      case "folder":
+        return new THREE.Vector3(1.3, 0.28, 0);
+      case "trash":
+        return new THREE.Vector3(0.94, 0.55, 0);
+      case "lamp":
+        return new THREE.Vector3(0.92, 0.3, 0);
+      case "stationery":
+        return new THREE.Vector3(1.35, 0.24, 0);
+    }
+  }
+
+  private projectRotateHandle(target: RotateTarget) {
+    const obj = this.targetObject(target);
+    const world = this.rotateAnchor(target)
+      .applyQuaternion(obj.quaternion)
+      .add(obj.position);
+    const projected = this.projected.copy(world).project(this.camera);
+    const depth = -this.projectedTarget
+      .copy(world)
+      .applyMatrix4(this.camera.matrixWorldInverse).z;
+    this.rotateHandle.style.left =
+      ((projected.x + 1) * this.width) / 2 + "px";
+    this.rotateHandle.style.top =
+      ((1 - projected.y) * this.height) / 2 + "px";
+    this.rotateHandle.style.zIndex = String(
+      Math.round(10000 - depth * 100) + 30,
+    );
+  }
+
+  private finishRotate(cancel: boolean) {
+    const gesture = this.rotateGesture;
+    if (!gesture) return;
+    this.rotateGesture = null;
+    if (this.rotateHandle.hasPointerCapture(gesture.pointerId))
+      this.rotateHandle.releasePointerCapture(gesture.pointerId);
+    if (cancel && gesture.moved)
+      this.setTargetQuaternion(gesture.target, gesture.startQuaternion);
+    else if (!cancel && gesture.moved) this.commitRotation(gesture.target);
+    this.options.onObjectDragChange(false);
+  }
+
   setTheme(theme: Theme): void {
     if (this.disposed || this.appliedTheme === theme) return;
     let texture = this.textures.get(theme);
@@ -587,6 +1033,9 @@ export class DeskScene {
       mesh.visible = target === location;
     for (const [target, button] of this.buttons)
       button.classList.toggle("desk-drop-active", target === location);
+    for (const [id, paper] of this.papers)
+      paper.setCrumpled(id === this.draggingNote && location === "trash");
+    this.objectGesture?.peel?.setCrumpled(location === "trash");
     this.requestRender();
   }
 
@@ -594,6 +1043,7 @@ export class DeskScene {
     if (this.disposed) return;
     this.disposed = true;
     this.observer.disconnect();
+    this.finishRotate(true);
     this.finishObjectDrag(true);
     this.finishLampDrag(true);
     if (this.frame !== null) cancelAnimationFrame(this.frame);
@@ -740,6 +1190,8 @@ export class DeskScene {
     if (gesture.peel) {
       if (!gesture.peel.sheet.parent) this.scene.add(gesture.peel.sheet);
       gesture.peel.move(this.intersection);
+      const target = this.getDropTarget(event.clientX, event.clientY);
+      this.setDropHighlight(target);
       this.requestRender();
       return;
     }
@@ -754,18 +1206,27 @@ export class DeskScene {
   private finishObjectDrag(cancel: boolean): void {
     const gesture = this.objectGesture;
     if (!gesture) return;
+    const overTrash = !cancel && this.activeHighlight === "trash";
+    this.setDropHighlight(null);
     this.objectGesture = null;
     gesture.button.classList.remove("is-dragging");
     if (gesture.button.hasPointerCapture(gesture.pointerId))
       gesture.button.releasePointerCapture(gesture.pointerId);
     if (gesture.peel) {
-      const position = cancel ? null : gesture.peel.drop(this.deskWidth,this.deskDepth);
+      const position =
+        cancel || overTrash
+          ? null
+          : gesture.peel.drop(this.deskWidth, this.deskDepth);
       if (position) {
         const peel = gesture.peel;
+        const wrinkle = peel.wrinkledAmount();
         void this.options
           .onPlaceBlank(position)
           .then((id) => {
-            if (id && !this.disposed) this.dropping.add(id);
+            if (id && !this.disposed) {
+              this.dropping.add(id);
+              if (wrinkle > 0) this.pendingWrinkles.set(id, wrinkle);
+            }
           })
           .finally(() => {
             peel.dispose();
@@ -906,6 +1367,11 @@ export class DeskScene {
   // against the visible meshes first, including when V is held.
   private routeHit = (event: Event) => {
     if(!event.isTrusted||!(event instanceof MouseEvent))return;
+    if (
+      event.target instanceof Element &&
+      event.target.closest(".desk-rotate-handle")
+    )
+      return;
     if (event.type === "pointerdown") this.suppressClick = false;
     else {
       // Keyboard activation has no pointer coordinates.
@@ -970,6 +1436,7 @@ export class DeskScene {
   };
 
   private resize() {
+    this.finishRotate(true);
     this.finishObjectDrag(true);
     this.finishLampDrag(true);
     this.width = Math.max(this.host.clientWidth, 1);
@@ -1037,9 +1504,11 @@ export class DeskScene {
       this.lastFrame = now;
       let moving = this.physics?.step(dt) ?? false;
       for (const [id, paper] of this.papers) {
-        // Keep the physical stack intact while showing this sheet up close.
-        paper.material.visible = id !== this.foregroundNote;
-        paper.object.castShadow = paper.material.visible;
+        // Notes on the desk must always stay opaque and rendered, including
+        // while another note is open in the editor.
+        if (!paper.object.visible) paper.object.visible = true;
+        paper.material.visible = true;
+        paper.object.castShadow = true;
         const held = this.draggingNote === id;
         if (
           paper.flex(
@@ -1060,6 +1529,10 @@ export class DeskScene {
           true,
         );
       }
+      if (
+        this.objectGesture?.peel?.update(Math.min(dt, 0.035))
+      )
+        moving = true;
       if (moving) this.requestRender();
       else if (this.dirty && !this.draggingNote && !this.objectGesture)
         this.persist();
@@ -1104,6 +1577,19 @@ export class DeskScene {
         1.6,
         1.6,
       );
+      const rotateTarget = this.currentRotateTarget();
+      if (rotateTarget) {
+        this.projectRotateHandle(rotateTarget);
+        this.rotateHandle.hidden = false;
+        this.rotateHandle.classList.add("is-visible");
+        this.rotateHandle.setAttribute(
+          "aria-label",
+          rotateTarget.kind === "paper" ? "旋轉紙條" : "旋轉桌上物件",
+        );
+      } else {
+        this.rotateHandle.hidden = true;
+        this.rotateHandle.classList.remove("is-visible");
+      }
       this.renderer.render(this.scene, this.camera);
     });
   }

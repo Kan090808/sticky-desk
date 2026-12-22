@@ -114,6 +114,7 @@ function Editor({
   const [discard, setDiscard] = useState(false);
   const [preview, setPreview] = useState(false);
   const writing = useRef<HTMLTextAreaElement>(null);
+  const backdropPress = useRef<number | null>(null);
   const dirty =
     content !== (note?.content ?? "") || color !== (note?.color ?? "cream");
   const close = () => {
@@ -175,6 +176,18 @@ function Editor({
       ref={dialog}
       className={`held-paper tone-${color}`}
       aria-label={note ? "編輯便條紙" : "新增便條紙"}
+      onPointerDown={(event) => {
+        backdropPress.current =
+          event.target === event.currentTarget ? event.pointerId : null;
+      }}
+      onPointerUp={(event) => {
+        if (backdropPress.current !== event.pointerId) return;
+        backdropPress.current = null;
+        if (event.target === event.currentTarget) close();
+      }}
+      onPointerCancel={() => {
+        backdropPress.current = null;
+      }}
       onCancel={(event) => {
         event.preventDefault();
         if (discard) setDiscard(false);
@@ -322,6 +335,11 @@ export default function App() {
   const suppressOpenUntil = useRef(0);
   const objectDragging = useRef(false);
   const poseWrites = useRef(Promise.resolve());
+  const patchNoteRef = useRef<
+    ((id: string, patch: Partial<Note>, rollback?: Note) => Promise<Note>) | null
+  >(null);
+  const rotationQueue = useRef(new Map<string, number>());
+  const rotationSaving = useRef(new Set<string>());
   const gesture = useRef<{
     note: Note;
     pointerId: number;
@@ -446,6 +464,38 @@ export default function App() {
         },
         onToggleLamp: () =>
           setLighting((current) => ({ ...current, lampOn: !current.lampOn })),
+        onRotateNote: (id, rotation) => {
+          const current = boardRef.current?.notes.find((n) => n.id === id);
+          if (!current) return;
+          setBoard((value) =>
+            value && {
+              ...value,
+              notes: value.notes.map((note) =>
+                note.id === id ? { ...note, rotation } : note,
+              ),
+            },
+          );
+          rotationQueue.current.set(id, rotation);
+          if (rotationSaving.current.has(id)) return;
+          rotationSaving.current.add(id);
+          void (async () => {
+            while (rotationQueue.current.has(id)) {
+              const next = rotationQueue.current.get(id)!;
+              rotationQueue.current.delete(id);
+              try {
+                await patchNoteRef.current?.(id, { rotation: next }, current);
+              } catch (err) {
+                rotationQueue.current.delete(id);
+                setNotice({
+                  text:
+                    err instanceof Error ? err.message : "紙條旋轉未儲存",
+                  error: true,
+                });
+              }
+            }
+            rotationSaving.current.delete(id);
+          })();
+        },
         savePoses,
         onObjectDragChange: (dragging) => {
           objectDragging.current = dragging;
@@ -612,6 +662,7 @@ export default function App() {
       setSaving((n) => n - 1);
     }
   };
+  patchNoteRef.current = patchNote;
   const moveNote = async (note: Note, location: Location) => {
     try {
       await patchNote(note.id, { location });
@@ -949,7 +1000,11 @@ export default function App() {
               </p>
               <p>
                 <strong>按住 V</strong>{" "}
-                暫時看穿桌上物件，放開即恢復。物件推到畫面邊緣會停在桌上，翻倒的垃圾桶可雙擊扶正。
+                暫時看穿桌上物件，放開即恢復。紙條與物件最多可有一半超出畫面，仍會留在桌上；翻倒的垃圾桶可雙擊扶正。
+              </p>
+              <p>
+                <strong>旋轉把手</strong>{" "}
+                移到紙條或物件邊緣拖曳圓形箭頭繞中心旋轉，按住 Shift 吸附 15°；雙擊把手或按 0 歸零。
               </p>
               <p>
                 <strong>房間燈與桌燈可獨立開關</strong>
