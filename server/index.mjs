@@ -101,6 +101,9 @@ export function createApp({
   app.patch("/api/settings", (req, res) => {
     res.json(store.updateSettings(req.body));
   });
+  app.patch("/api/poses", (req, res) => {
+    res.json(store.updatePoses(req.body));
+  });
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API route not found." });
   });

@@ -1,24 +1,12 @@
 import * as THREE from "three";
-import {
-  CSS3DObject,
-  CSS3DRenderer,
-} from "three/addons/renderers/CSS3DRenderer.js";
-import type {
-  DeskLayout,
-  DeskObject,
-  DeskPosition,
-  Note,
-  Theme,
-} from "./types";
-
+import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
+import { DeskPhysics } from "./physics";
+import { Peel } from "./peel";
+import { Paper } from "./paper";
+import type { Board, DeskObject, DeskPose, Theme } from "./types";
+type Poses = Record<string, DeskPose>;
 type Container = "folder" | "trash";
 const DESK_OBJECTS = ["folder", "trash", "lamp", "stationery"] as const;
-type ObjectBounds = {
-  left: number;
-  right: number;
-  back: number;
-  front: number;
-};
 export interface DeskLighting {
   roomOn: boolean;
   lampOn: boolean;
@@ -26,96 +14,56 @@ export interface DeskLighting {
 type Options = {
   onOpenContainer: (location: Container) => void;
   onCreateNote: () => void;
+  onPlaceBlank: (position: {
+    x: number;
+    y: number;
+  }) => Promise<string | undefined>;
   onToggleLamp: () => void;
-  onMoveObject: (object: DeskObject, position: DeskPosition) => void;
+  savePoses: (poses: Poses) => void;
   onObjectDragChange: (dragging: boolean) => void;
   onError?: (message: string) => void;
 };
-type Paper = {
-  object: CSS3DObject;
-  shadow: THREE.Mesh;
-  element: HTMLElement;
-  x: number;
-  y: number;
-  elevation: number;
-};
-
-const PAPER_WIDTH = 3.2;
-const PAPER_HEIGHT = 2.7;
-const PAPER_Y = 0.105;
-const PAPER_THICKNESS = 0.001;
-const PAPER_SPACING = 0.0015;
-const PAPER_DRAG_LIFT = 0.14;
-const PAPER_COLORS = {
-  cream: 0xf3ead3,
-  sage: 0xdde3ce,
-  rose: 0xecd8ce,
-  blue: 0xd9e3e2,
-};
-
+const PAPER_Y = 0.013;
 /** Fixed physical desktop. Coordinates describe paper centers, not their upper-left corners. */
 export class DeskScene {
   private readonly scene = new THREE.Scene();
-  private readonly domScene = new THREE.Scene();
   private readonly camera = new THREE.OrthographicCamera(
     -12,
     12,
     8,
     -8,
     0.1,
-    100,
+    140,
   );
+  private physics?: DeskPhysics;
+  private pending?: [Board, Map<string, HTMLElement>];
+  private readonly bodies = new Map<string, THREE.Object3D>();
+  private saved: Poses = {};
+  private latest: Poses = {};
+  private dirty = false;
+  private lastFrame = 0;
+  private deskWidth = 22;
+  private deskDepth = 13;
+  private readonly listeners = new AbortController();
   private readonly renderer: THREE.WebGLRenderer;
-  private readonly css = new CSS3DRenderer();
   private readonly labels = document.createElement("div");
   private readonly buttons = new Map<Container, HTMLButtonElement>();
   private readonly papers = new Map<string, Paper>();
   private draggingNote: string | null = null;
-  private readonly paperGeometry = new THREE.BoxGeometry(
-    PAPER_WIDTH,
-    PAPER_HEIGHT,
-    PAPER_THICKNESS,
-  );
-  private readonly paperMaterials = new Map<
-    Note["color"],
-    THREE.MeshStandardMaterial
-  >();
   private readonly textures = new Map<Theme, THREE.CanvasTexture>();
   private readonly topMaterial = new THREE.MeshStandardMaterial({
     roughness: 0.78,
     metalness: 0,
     bumpScale: 0.025,
   });
-  private readonly targets: Record<Container, THREE.Vector3> = {
-    folder: new THREE.Vector3(-8.0, 0.2, -2.0),
-    trash: new THREE.Vector3(8.05, 0.65, 3.15),
-  };
-  private readonly labelAnchors: Record<Container, THREE.Vector3> = {
-    folder: new THREE.Vector3(-8.0, 0.4, 0.07),
-    trash: new THREE.Vector3(8.05, 0.12, 4.56),
-  };
   private readonly highlightMeshes = new Map<Container, THREE.Mesh>();
-  private readonly workspace = { left: -4, right: 4, back: -3, front: 3 };
   private readonly props = new Map<Container, THREE.Group>();
   private readonly lamp = new THREE.Group();
   private readonly lampHead = new THREE.Group();
   private readonly lampHandle = document.createElement("button");
-  private lampAzimuth = 0;
+  private lampAzimuth = -66;
   private lampTilt = 35;
-  private readonly layout: DeskLayout = {
-    folder: { x: 0, y: 0 },
-    trash: { x: 1, y: 1 },
-    lamp: { x: 1, y: 0 },
-    stationery: { x: 0, y: 1 },
-  };
   private layoutReady = false;
-  private pendingLayout: DeskLayout | null = null;
-  private readonly objectBounds: Record<DeskObject, ObjectBounds> = {
-    folder: { left: 0, right: 0, back: 0, front: 0 },
-    trash: { left: 0, right: 0, back: 0, front: 0 },
-    lamp: { left: 0, right: 0, back: 0, front: 0 },
-    stationery: { left: 0, right: 0, back: 0, front: 0 },
-  };
   private objectGesture: {
     object: DeskObject;
     button: HTMLButtonElement;
@@ -124,11 +72,20 @@ export class DeskScene {
     clientY: number;
     offsetX: number;
     offsetZ: number;
-    originalX: number;
-    originalY: number;
+    peel?: Peel;
     moved: boolean;
   } | null = null;
-  private suppressedClick: DeskObject | null = null;
+  private suppressClick = false;
+  private readonly dropping = new Set<string>();
+  private foregroundNote: string | null = null;
+  setForeground(id: string | null, folderOpen: boolean) {
+    // Leave the body's visibility flag to physics so an open folder is
+    // never mistaken for one that fell off the desk.
+    for (const part of this.objectGroup("folder").children)
+      part.visible = !folderOpen;
+    this.foregroundNote = id;
+    this.requestRender();
+  }
   private lampGesture: {
     pointerId: number;
     x: number;
@@ -138,9 +95,6 @@ export class DeskScene {
     moved: boolean;
   } | null = null;
   private readonly stationery = new THREE.Group();
-  private readonly stationeryBounds = new THREE.Box3();
-  private readonly stationeryCenter = new THREE.Vector3();
-  private readonly stationerySize = new THREE.Vector3();
   private readonly actionButtons = new Map<
     "create" | "lamp",
     HTMLButtonElement
@@ -152,7 +106,7 @@ export class DeskScene {
   );
   private readonly roomSun = new THREE.DirectionalLight(0xffe4bc, 2.2);
   private readonly roomFill = new THREE.DirectionalLight(0xe3e8e2, 0.35);
-  private readonly bulb = new THREE.SpotLight(0xffd099, 220, 60, 0.68, 0.7, 2);
+  private readonly bulb = new THREE.SpotLight(0xffd099, 130, 60, 0.68, 0.95, 2);
   private readonly diffuserMaterial = new THREE.MeshStandardMaterial({
     color: 0xffefc8,
     emissive: 0xffcd7d,
@@ -164,7 +118,7 @@ export class DeskScene {
     lampOn: true,
   };
   private readonly table = new THREE.Mesh(
-    new THREE.BoxGeometry(1, 0.6, 1),
+    new THREE.PlaneGeometry(1,1).rotateX(-Math.PI/2),
     this.topMaterial,
   );
   private readonly projected = new THREE.Vector3();
@@ -176,8 +130,7 @@ export class DeskScene {
   private readonly lampAimDown = new THREE.Vector3();
   private readonly downward = new THREE.Vector3(0, -1, 0);
   private readonly lightSample = new THREE.Vector3();
-  private propScale = 0.7;
-  private paperScale = 1;
+
   private readonly raycaster = new THREE.Raycaster();
   private readonly cursor = new THREE.Vector2();
   private readonly intersection = new THREE.Vector3();
@@ -218,7 +171,7 @@ export class DeskScene {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.16;
+    this.renderer.toneMappingExposure = 1.06;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.domElement.className = "desk-webgl";
@@ -227,13 +180,8 @@ export class DeskScene {
       "webglcontextlost",
       this.onContextLost,
     );
-    this.css.domElement.className = "desk-css3d";
     this.labels.className = "desk-label-layer";
-    this.host.append(
-      this.renderer.domElement,
-      this.css.domElement,
-      this.labels,
-    );
+    this.host.append(this.renderer.domElement,this.labels);
     this.camera.position.set(0, 24, 10.5);
     this.camera.lookAt(0, 0, 0);
     this.camera.updateMatrixWorld();
@@ -273,7 +221,7 @@ export class DeskScene {
       );
       button.title =
         action === "create"
-          ? "便利貼紙疊與筆：點擊新增便條紙，拖曳移動"
+          ? "點一下新增，拖曳紙疊撕下一張，拖鉛筆搬動整組"
           : "桌燈：點擊開關，拖曳底座移動";
       this.configureObjectButton(
         button,
@@ -292,7 +240,13 @@ export class DeskScene {
     );
     this.lampHandle.title = "拖曳燈頭調整方向";
     this.lampHandle.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0 || this.lampGesture || this.objectGesture) return;
+      if (
+        event.button !== 0 ||
+        this.lampGesture ||
+        this.objectGesture ||
+        this.draggingNote
+      )
+        return;
       event.preventDefault();
       this.lampHandle.focus({ preventScroll: true });
       this.lampHandle.setPointerCapture(event.pointerId);
@@ -343,71 +297,224 @@ export class DeskScene {
     });
     this.labels.append(this.lampHandle);
     this.setTheme("oak");
+    const signal = this.listeners.signal;
+    window.addEventListener("keydown", this.peek, { signal });
+    window.addEventListener("keyup", this.peek, { signal });
+    window.addEventListener("blur", this.hidePeek, { signal });
+    for (const type of ["pointerdown", "click", "dblclick"])
+      this.host.addEventListener(type, this.routeHit, {
+        capture: true,
+        signal,
+      });
+    this.resize();
+    DeskPhysics.create(this.deskWidth, this.deskDepth)
+      .then((physics) => {
+        if (this.disposed) {
+          physics.dispose();
+          return;
+        }
+        this.physics = physics;
+        physics.resize(this.deskWidth,this.deskDepth);
+        if (this.pending) this.sync(...this.pending);
+        this.pending = undefined;
+      })
+      .catch((error) => {
+        console.error(error);
+        this.options.onError?.("無法啟動桌面物理模擬。");
+      });
     this.observer = new ResizeObserver(() => this.resize());
     this.observer.observe(host);
-    this.resize();
   }
 
-  syncNotes(notes: Note[], elements: Map<string, HTMLElement>): void {
-    if (this.disposed) return;
+  sync(board: Board, elements: Map<string, HTMLElement>) {
+    if (!this.physics) {
+      this.pending = [board, elements];
+      return;
+    }
+    const { layout, poses = {} } = board.settings;
+    if (!this.layoutReady) {
+      for (const id of DESK_OBJECTS) {
+        const obj = this.objectGroup(id),
+          { x, y } = layout[id];
+        const dx=this.deskWidth/2 - {lamp:2.4, trash:1.85,folder:2.2,stationery:2.25}[id];
+        const dz=this.deskDepth/2 - {lamp:3.5, trash:1.9,folder:2.55,stationery:2.15}[id];
+        obj.position.set((x * 2 - 1) * dx, 0.01, (y * 2 - 1) * dz);
+        this.register(id, obj, poses[id]);
+      }
+      this.layoutReady = true;
+    }
+    // A second open window can move a piece. Ignore polling while a local
+    // drag is in flight, and never reset bodies for our own save response.
+    if (!this.dirty && !this.objectGesture && !this.draggingNote) {
+      for (const [id, obj] of this.bodies) {
+        const pose = poses[id];
+        if (
+          !pose ||
+          this.latest[id] ||
+          JSON.stringify(pose) === JSON.stringify(this.saved[id])
+        )
+          continue;
+        this.register(id, obj, pose);
+      }
+    }
     const live = new Set<string>();
-    for (const note of notes) {
-      if (note.location !== "desk") continue;
-      const element = elements.get(note.id);
-      if (!element) continue;
-      live.add(note.id);
-      let paper = this.papers.get(note.id);
-      if (paper && paper.element !== element) {
-        this.domScene.remove(paper.object);
-        this.releasePaperElement(paper.element);
-        element.classList.add("desk-note-surface");
-        paper.element = element;
-        paper.object = new CSS3DObject(element);
-        this.domScene.add(paper.object);
-      }
+    for (const note of board.notes) {
+      const id = note.id,
+        element = elements.get(id);
+      if (note.location !== "desk" || !element) continue;
+      live.add(id);
+      let paper = this.papers.get(id);
       if (!paper) {
-        element.classList.add("desk-note-surface");
-        const object = new CSS3DObject(element);
-        object.scale.setScalar(0.01);
-        const shadow = new THREE.Mesh(
-          this.paperGeometry,
-          this.getPaperMaterial(note.color),
-        );
-        shadow.castShadow = true;
-        shadow.receiveShadow = true;
-        this.domScene.add(object);
-        this.scene.add(shadow);
-        paper = { object, shadow, element, x: note.x, y: note.y, elevation: 0 };
-        this.papers.set(note.id, paper);
+        element.className = "desk-note-surface";
+        this.labels.append(element);
+        paper = new Paper(element);
+        this.papers.set(id, paper);
+        this.scene.add(paper.object);
+        const x = (this.deskWidth-3.2) * (note.x - 0.5),
+          z = (this.deskDepth-2.7) * (note.y - 0.5);
+        const released = this.dropping.delete(id);
+        let y = released ? 0.64 : 0.06;
+        if (released) this.dirty = true;
+        if (!poses[id]) {
+          for (const other of this.bodies.values()) {
+            if (!other.visible) continue;
+            const bounds = new THREE.Box3().setFromObject(other);
+            if (
+              bounds.min.x < x + 1.75 &&
+              bounds.max.x > x - 1.75 &&
+              bounds.min.z < z + 1.5 &&
+              bounds.max.z > z - 1.5
+            )
+              y = Math.max(y, bounds.max.y + 0.05);
+          }
+        }
+        paper.object.position.set(x, y, z);
+        paper.object.rotation.y = THREE.MathUtils.degToRad(note.rotation);
+        this.register(id, paper.object, poses[id]);
       }
-      // Keep unbounded transient drag coordinates; only the persistence layer clamps resting positions.
-      paper.x = note.x;
-      paper.y = note.y;
-      paper.object.rotation.set(
-        -Math.PI / 2,
-        0,
-        THREE.MathUtils.degToRad(note.rotation),
-      );
-      paper.shadow.quaternion.copy(paper.object.quaternion);
-      paper.shadow.material = this.getPaperMaterial(note.color);
+      paper.update(note, () => this.requestRender());
     }
-    for (const [id, paper] of this.papers) {
+    for (const [id, paper] of this.papers)
       if (!live.has(id)) this.removePaper(id, paper);
-    }
-    this.stackPapers();
     this.requestRender();
   }
-
-  setNoteInteraction(id: string | null, dragging = false): void {
-    if (this.disposed) return;
-    const paper = id === null ? undefined : this.papers.get(id);
-    if (paper && id !== null) {
-      // Map order is the scene's single stacking order; polling never resets it.
-      this.papers.delete(id);
-      this.papers.set(id, paper);
+  private register(id: string, obj: THREE.Object3D, pose?: DeskPose) {
+    this.bodies.set(id, obj);
+    if (pose) {
+      obj.position.fromArray(pose.position);
+      obj.quaternion.fromArray(pose.rotation);
     }
-    this.draggingNote = paper && dragging ? id : null;
-    this.stackPapers();
+    this.physics!.add(
+      id,
+      this.papers.has(id) ? "paper" : (id as DeskObject),
+      obj,
+      1,
+      pose?.fallen,
+    );
+    this.saved[id] = pose ?? this.pose(obj);
+  }
+  private pose(obj: THREE.Object3D): DeskPose {
+    return {
+      position: obj.position.toArray(),
+      rotation: obj.quaternion.toArray(),
+      fallen: false,
+    };
+  }
+  private persist() {
+    const poses: Poses = {};
+    for (const [id, obj] of this.bodies) {
+      const pose = this.pose(obj),
+        prior = this.latest[id] ?? this.saved[id];
+      if (
+        prior.fallen === pose.fallen &&
+        prior.position.every(
+          (n, i) => Math.abs(n - pose.position[i]) < 0.0001,
+        ) &&
+        prior.rotation.every((n, i) => Math.abs(n - pose.rotation[i]) < 0.0001)
+      )
+        continue;
+      this.latest[id] = poses[id] = pose;
+    }
+    this.dirty = false;
+    if (Object.keys(poses).length) this.options.savePoses(poses);
+  }
+  confirmPoses(saved: Poses, submitted: Poses) {
+    for (const [id, pose] of Object.entries(saved)) {
+      if (!this.bodies.has(id)) continue;
+      if (this.latest[id] === submitted[id]) delete this.latest[id];
+      this.saved[id] = pose;
+    }
+  }
+  rollback(failed: Poses) {
+    for (const [id, pose] of Object.entries(failed)) {
+      if (this.latest[id] !== pose || !this.bodies.has(id)) continue;
+      delete this.latest[id];
+      this.register(id, this.bodies.get(id)!, this.saved[id]);
+    }
+    this.requestRender();
+  }
+  private removePaper(id: string, paper: Paper) {
+    this.physics?.remove(id);
+    this.bodies.delete(id);
+    this.scene.remove(paper.object);
+    paper.dispose();
+    this.papers.delete(id);
+
+    delete this.latest[id];
+    delete this.saved[id];
+    if (this.draggingNote === id) this.draggingNote = null;
+  }
+
+  grab(id: string, x: number, y: number) {
+    const paper = this.papers.get(id);
+    if (
+      !paper ||
+      this.objectGesture ||
+      this.lampGesture ||
+      !this.screenPoint(x, y)
+    )
+      return false;
+    paper.grip
+      .copy(this.intersection)
+      .sub(paper.object.position)
+      .applyQuaternion(paper.object.quaternion.clone().invert());
+    return true;
+  }
+  private screenPoint(x: number, y: number) {
+    const rect = this.host.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    this.cursor.set(
+      ((x - rect.left) * 2) / rect.width - 1,
+      1 - ((y - rect.top) * 2) / rect.height,
+    );
+    this.raycaster.setFromCamera(this.cursor, this.camera);
+    return this.raycaster.ray.intersectPlane(this.deskPlane, this.intersection);
+  }
+  dragPaper(id: string, x: number, y: number) {
+    const paper = this.papers.get(id);
+    if (!paper || !this.screenPoint(x, y)) return;
+    this.suppressClick = true;
+    this.draggingNote = id;
+    const center = this.intersection.sub(
+      paper.grip.clone().applyQuaternion(paper.object.quaternion),
+    );
+    const bin = this.objectGroup("trash");
+    const lift =
+      bin.visible &&
+      Math.hypot(bin.position.x - center.x, bin.position.z - center.z) < 4.25
+        ? 2
+        : 0.42;
+    this.physics!.drag(id, center.x, center.z, lift);
+    this.requestRender();
+  }
+  releasePaper(cancel: boolean) {
+    if (!this.draggingNote) return;
+    if (cancel) this.physics!.cancel();
+    else {
+      this.physics!.release(this.draggingNote);
+      this.dirty = true;
+    }
+    this.draggingNote = null;
     this.requestRender();
   }
 
@@ -416,6 +523,7 @@ export class DeskScene {
     let texture = this.textures.get(theme);
     if (!texture) {
       texture = this.makeWoodTexture(theme);
+      this.fitGrain(texture);
       this.textures.set(theme, texture);
     }
     this.topMaterial.map = texture;
@@ -437,52 +545,6 @@ export class DeskScene {
     this.requestRender();
   }
 
-  setLayout(layout: DeskLayout): void {
-    if (this.disposed) return;
-    if (this.objectGesture || this.lampGesture) {
-      this.pendingLayout = layout;
-      return;
-    }
-    const preserveDirection = this.layoutReady;
-    let changed = false;
-    for (const object of DESK_OBJECTS) {
-      const current = this.layout[object];
-      const next = layout[object];
-      if (this.layoutReady && current.x === next.x && current.y === next.y)
-        continue;
-      current.x = next.x;
-      current.y = next.y;
-      this.positionObject(object, preserveDirection);
-      changed = true;
-    }
-    this.layoutReady = true;
-    if (changed) this.requestRender();
-  }
-
-  screenToDesk(
-    clientX: number,
-    clientY: number,
-  ): { x: number; y: number } | null {
-    if (this.disposed) return null;
-    const rect = this.host.getBoundingClientRect();
-    if (!rect.width || !rect.height) return null;
-    this.cursor.set(
-      ((clientX - rect.left) / rect.width) * 2 - 1,
-      -((clientY - rect.top) / rect.height) * 2 + 1,
-    );
-    this.raycaster.setFromCamera(this.cursor, this.camera);
-    if (!this.raycaster.ray.intersectPlane(this.deskPlane, this.intersection))
-      return null;
-    return {
-      x:
-        (this.intersection.x - this.workspace.left) /
-        (this.workspace.right - this.workspace.left),
-      y:
-        (this.intersection.z - this.workspace.back) /
-        (this.workspace.front - this.workspace.back),
-    };
-  }
-
   getDropTarget(clientX: number, clientY: number): Container | null {
     if (this.disposed) return null;
     const rect = this.host.getBoundingClientRect();
@@ -492,32 +554,26 @@ export class DeskScene {
       -((clientY - rect.top) / rect.height) * 2 + 1,
     );
     this.raycaster.setFromCamera(this.cursor, this.camera);
-    // Test world-space footprints rather than DOM hit testing: a dragged note cannot mask these targets.
     for (const location of ["trash", "folder"] as const) {
-      const anchor = this.targets[location];
-      this.targetPlane.constant = -anchor.y;
+      if (
+        !this.props.get(location)!.visible ||
+        this.physics?.isTipped(location)
+      )
+        continue;
+      const obj = this.props.get(location)!;
+      this.targetPlane.constant = -(
+        obj.position.y + (location === "trash" ? 1.55 : 0.2)
+      );
       if (
         !this.raycaster.ray.intersectPlane(this.targetPlane, this.intersection)
       )
         continue;
-      const dx = this.intersection.x - anchor.x;
-      const dz = this.intersection.z - anchor.z;
+      obj.worldToLocal(this.intersection);
+      const { x, z } = this.intersection;
       if (
-        location === "folder"
-          ? Math.abs(dx) < 1.65 * this.propScale &&
-            Math.abs(dz) < 2.0 * this.propScale
-          : dx * dx + dz * dz < (1.55 * this.propScale) ** 2
-      )
-        return location;
-    }
-    // The visible labels are also valid drop targets, including their accessible hit padding.
-    for (const [location, button] of this.buttons) {
-      const bounds = button.getBoundingClientRect();
-      if (
-        clientX >= bounds.left &&
-        clientX <= bounds.right &&
-        clientY >= bounds.top &&
-        clientY <= bounds.bottom
+        location === "trash"
+          ? x * x + z * z < 1.18 ** 2
+          : Math.abs(x) < 1.5 && Math.abs(z) < 1.8
       )
         return location;
     }
@@ -546,11 +602,12 @@ export class DeskScene {
       this.onContextLost,
     );
     for (const [id, paper] of this.papers) this.removePaper(id, paper);
-    const geometries = new Set<THREE.BufferGeometry>([this.paperGeometry]);
-    const materials = new Set<THREE.Material>([
-      this.topMaterial,
-      ...this.paperMaterials.values(),
-    ]);
+    this.listeners.abort();
+    this.physics?.dispose();
+
+    this.scene.environment?.dispose();
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>([this.topMaterial]);
     this.scene.traverse((object) => {
       if (object instanceof THREE.Mesh) {
         geometries.add(object.geometry);
@@ -569,10 +626,10 @@ export class DeskScene {
     for (const material of materials) material.dispose();
     for (const texture of this.textures.values()) texture.dispose();
     this.scene.clear();
-    this.domScene.clear();
+
     this.renderer.dispose();
     this.renderer.domElement.remove();
-    this.css.domElement.remove();
+
     this.labels.remove();
     this.buttons.clear();
     this.actionButtons.clear();
@@ -586,11 +643,15 @@ export class DeskScene {
     object: DeskObject,
     onClick: () => void,
   ): void {
-    button.setAttribute("aria-description", "點擊操作，拖曳移動位置。");
+    button.setAttribute("aria-description", button.title);
     button.addEventListener("click", (event) => {
       if (this.objectGesture || this.lampGesture) return;
-      if (event.detail !== 0 && this.suppressedClick === object) {
-        this.suppressedClick = null;
+      if (object === "trash" && this.physics?.isTipped(object)) {
+        if (event.detail >= 2 || event.detail === 0) {
+          this.physics.upright(object);
+          this.dirty = true;
+          this.requestRender();
+        }
         return;
       }
       onClick();
@@ -599,14 +660,17 @@ export class DeskScene {
       if (
         event.button !== 0 ||
         !this.layoutReady ||
+        this.draggingNote ||
         this.objectGesture ||
         this.lampGesture
       )
         return;
       const group = this.objectGroup(object);
-      this.objectPlane.constant = -group.position.y;
+      this.objectPlane.constant = -(
+        group.position.y + (object === "stationery" ? 0.32 : 0)
+      );
       if (!this.intersectObjectPlane(event)) return;
-      this.suppressedClick = null;
+
       button.focus({ preventScroll: true });
       button.setPointerCapture(event.pointerId);
       this.objectGesture = {
@@ -615,10 +679,14 @@ export class DeskScene {
         pointerId: event.pointerId,
         clientX: event.clientX,
         clientY: event.clientY,
+        peel:
+          object === "stationery" &&
+          !event.shiftKey &&
+          group.worldToLocal(this.intersection.clone()).x < 1.02
+            ? new Peel(group, this.intersection)
+            : undefined,
         offsetX: group.position.x - this.intersection.x,
         offsetZ: group.position.z - this.intersection.z,
-        originalX: this.layout[object].x,
-        originalY: this.layout[object].y,
         moved: false,
       };
       this.options.onObjectDragChange(true);
@@ -667,28 +735,19 @@ export class DeskScene {
     if (!this.intersectObjectPlane(event)) return;
     gesture.moved = true;
     gesture.button.classList.add("is-dragging");
-    this.suppressedClick = gesture.object;
-    const bounds = this.objectBounds[gesture.object];
-    const position = this.layout[gesture.object];
-    position.x =
-      bounds.right === bounds.left
-        ? gesture.originalX
-        : THREE.MathUtils.clamp(
-            (this.intersection.x + gesture.offsetX - bounds.left) /
-              (bounds.right - bounds.left),
-            0,
-            1,
-          );
-    position.y =
-      bounds.front === bounds.back
-        ? gesture.originalY
-        : THREE.MathUtils.clamp(
-            (this.intersection.z + gesture.offsetZ - bounds.back) /
-              (bounds.front - bounds.back),
-            0,
-            1,
-          );
-    this.positionObject(gesture.object, true);
+    if (gesture.peel) gesture.button.blur();
+    this.suppressClick = true;
+    if (gesture.peel) {
+      if (!gesture.peel.sheet.parent) this.scene.add(gesture.peel.sheet);
+      gesture.peel.move(this.intersection);
+      this.requestRender();
+      return;
+    }
+    this.physics?.drag(
+      gesture.object,
+      this.intersection.x + gesture.offsetX,
+      this.intersection.z + gesture.offsetZ,
+    );
     this.requestRender();
   }
 
@@ -699,22 +758,28 @@ export class DeskScene {
     gesture.button.classList.remove("is-dragging");
     if (gesture.button.hasPointerCapture(gesture.pointerId))
       gesture.button.releasePointerCapture(gesture.pointerId);
-    if (cancel) {
-      const position = this.layout[gesture.object];
-      position.x = gesture.originalX;
-      position.y = gesture.originalY;
-      this.positionObject(gesture.object, true);
+    if (gesture.peel) {
+      const position = cancel ? null : gesture.peel.drop(this.deskWidth,this.deskDepth);
+      if (position) {
+        const peel = gesture.peel;
+        void this.options
+          .onPlaceBlank(position)
+          .then((id) => {
+            if (id && !this.disposed) this.dropping.add(id);
+          })
+          .finally(() => {
+            peel.dispose();
+            this.requestRender();
+          });
+      } else gesture.peel.dispose();
       this.requestRender();
-    }
-    const position = this.layout[gesture.object];
-    const x = position.x;
-    const y = position.y;
-    this.applyPendingLayout();
-    if (!cancel && gesture.moved) {
-      position.x = x;
-      position.y = y;
-      this.positionObject(gesture.object, true);
-      this.options.onMoveObject(gesture.object, { x, y });
+    } else if (gesture.moved) {
+      if (cancel) this.physics?.cancel();
+      else {
+        this.physics?.release(gesture.object);
+        this.dirty = true;
+      }
+      this.requestRender();
     }
     this.options.onObjectDragChange(false);
   }
@@ -725,6 +790,7 @@ export class DeskScene {
     const dy = event.clientY - gesture.y;
     if (!gesture.moved && Math.hypot(dx, dy) < 5) return;
     gesture.moved = true;
+    this.suppressClick = true;
     this.lampHandle.classList.add("is-dragging");
     this.aimLampInScreenSpace(this.lampAimStart, dx, dy);
     this.applyLighting();
@@ -742,10 +808,10 @@ export class DeskScene {
       .copy(direction)
       .addScaledVector(this.lampAimRight, dx)
       .addScaledVector(this.lampAimDown, dy);
+    this.lightSample.applyQuaternion(this.lamp.quaternion.clone().invert());
     if (this.lightSample.lengthSq() < 1e-8) return;
     this.lampAzimuth = THREE.MathUtils.radToDeg(
-      Math.atan2(this.lightSample.x, this.lightSample.z) -
-        Math.atan2(-this.lamp.position.x, -this.lamp.position.z),
+      Math.atan2(this.lightSample.x, this.lightSample.z),
     );
     this.lampTilt = THREE.MathUtils.radToDeg(
       Math.atan2(
@@ -774,14 +840,8 @@ export class DeskScene {
       this.applyLighting();
       this.requestRender();
     }
-    this.applyPendingLayout();
-    this.options.onObjectDragChange(false);
-  }
 
-  private applyPendingLayout(): void {
-    const layout = this.pendingLayout;
-    this.pendingLayout = null;
-    if (layout) this.setLayout(layout);
+    this.options.onObjectDragChange(false);
   }
 
   private objectGroup(object: DeskObject): THREE.Group {
@@ -790,357 +850,281 @@ export class DeskScene {
     return this.props.get(object)!;
   }
 
-  private positionObject(object: DeskObject, preserveDirection: boolean): void {
-    const group = this.objectGroup(object);
-    const bounds = this.objectBounds[object];
-    const position = this.layout[object];
-    const oldHeading = Math.atan2(-group.position.x, -group.position.z);
-    group.scale.setScalar(this.propScale);
-    group.position.set(
-      THREE.MathUtils.lerp(bounds.left, bounds.right, position.x),
-      object === "folder" || object === "stationery" ? 0.035 : 0.03,
-      THREE.MathUtils.lerp(bounds.back, bounds.front, position.y),
-    );
-    if (object === "lamp") {
-      // Azimuth is relative to the desk center; compensate translation so moving
-      // the base never steers the beam or changes a manually aimed world direction.
-      if (preserveDirection)
-        this.lampAzimuth += THREE.MathUtils.radToDeg(
-          oldHeading - Math.atan2(-group.position.x, -group.position.z),
-        );
-      this.applyLighting();
-    } else if (object === "folder" || object === "trash") {
-      this.targets[object].copy(group.position);
-      this.targets[object].y = object === "trash" ? 0.65 * this.propScale : 0.2;
-      this.labelAnchors[object].copy(this.targets[object]);
-      const highlight = this.highlightMeshes.get(object)!;
-      highlight.position.set(group.position.x, 0.02, group.position.z);
-      highlight.scale.setScalar(this.propScale);
-    }
-  }
-
-  private setObjectBounds(
-    object: DeskObject,
-    width: number,
-    depth: number,
-    left: number,
-    right: number,
-    back: number,
-    front: number,
-  ): void {
-    const bounds = this.objectBounds[object];
-    bounds.left = -width / 2 + left;
-    bounds.right = width / 2 - right;
-    bounds.back = -depth / 2 + back;
-    bounds.front = depth / 2 - front;
-    // Extremely short/narrow viewports cannot fit the complete footprint.
-    // Collapse only that axis; retain its normalized coordinate for later resize.
-    if (bounds.left > bounds.right)
-      bounds.left = bounds.right = (bounds.left + bounds.right) / 2;
-    if (bounds.back > bounds.front)
-      bounds.back = bounds.front = (bounds.back + bounds.front) / 2;
-  }
-
-  private getPaperMaterial(color: Note["color"]): THREE.MeshStandardMaterial {
-    let material = this.paperMaterials.get(color);
-    if (!material) {
-      material = new THREE.MeshStandardMaterial({
-        color: PAPER_COLORS[color],
-        roughness: 0.96,
+  private peekMaterials = new Map<THREE.Material, [boolean, number, boolean]>();
+  private hidePeek = () => {
+    for (const [mat, [transparent, opacity, depthWrite]] of this
+      .peekMaterials) {
+      Object.assign(mat, {
+        transparent,
+        opacity,
+        depthWrite,
+        needsUpdate: true,
       });
-      this.paperMaterials.set(color, material);
     }
-    return material;
+    this.peekMaterials.clear();
+    this.requestRender();
+  };
+  private peek = (e: KeyboardEvent) => {
+    if (e.code !== "KeyV") return;
+    if (e.type === "keyup") return this.hidePeek();
+    if (
+      e.repeat ||
+      e.metaKey ||
+      e.ctrlKey ||
+      e.altKey ||
+      document.querySelector('[role="dialog"]') ||
+      e.target instanceof HTMLInputElement ||
+      e.target instanceof HTMLTextAreaElement
+    )
+      return;
+    for (const id of DESK_OBJECTS)
+      this.objectGroup(id).traverse((child) => {
+        if (!(child instanceof THREE.Mesh)) return;
+        for (const mat of [child.material].flat()) {
+          if (this.peekMaterials.has(mat)) continue;
+          this.peekMaterials.set(mat, [
+            mat.transparent,
+            mat.opacity,
+            mat.depthWrite,
+          ]);
+          Object.assign(mat, {
+            transparent: true,
+            opacity: 0.14,
+            depthWrite: false,
+            needsUpdate: true,
+          });
+        }
+      });
+    this.requestRender();
+  };
+  private button(id: DeskObject) {
+    if (id === "lamp" || id === "stationery")
+      return this.actionButtons.get(id === "lamp" ? "lamp" : "create")!;
+    return this.buttons.get(id)!;
   }
-
-  private removePaper(id: string, paper: Paper): void {
-    this.domScene.remove(paper.object);
-    this.scene.remove(paper.shadow);
-    this.releasePaperElement(paper.element);
-    if (this.draggingNote === id) this.draggingNote = null;
-    this.papers.delete(id);
-  }
-
-  private releasePaperElement(element: HTMLElement): void {
-    element.classList.remove("desk-note-surface");
-    for (const property of ["filter", "z-index", "--paper-contact-shadow"])
-      element.style.removeProperty(property);
-  }
-
-  private stackPapers(): void {
-    if (this.draggingNote !== null) {
-      const dragged = this.papers.get(this.draggingNote);
-      if (dragged) {
-        this.papers.delete(this.draggingNote);
-        this.papers.set(this.draggingNote, dragged);
+  // DOM hit areas preserve keyboard and pointer capture. Resolve intersections
+  // against the visible meshes first, including when V is held.
+  private routeHit = (event: Event) => {
+    if(!event.isTrusted||!(event instanceof MouseEvent))return;
+    if (event.type === "pointerdown") this.suppressClick = false;
+    else {
+      // Keyboard activation has no pointer coordinates.
+      if (event.detail === 0) return;
+      if (this.suppressClick) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
       }
     }
-    let index = 0;
-    for (const [id, paper] of this.papers) {
-      paper.elevation =
-        index * PAPER_SPACING +
-        (id === this.draggingNote ? PAPER_DRAG_LIFT : 0);
-      paper.element.style.zIndex = String(++index);
-      this.positionPaper(paper);
+    if (!this.screenPoint(event.clientX, event.clientY)) return;
+    const roots = [...this.bodies.values()].filter((obj) => obj.visible);
+    const hit = this.raycaster.intersectObjects(roots, true)[0];
+    let target: HTMLElement | undefined;
+    if (hit) {
+      let obj = hit.object;
+      let head = false;
+      while (obj.parent && obj.parent !== this.scene) {
+        if (obj === this.lampHead) head = true;
+        obj = obj.parent;
+      }
+      for (const [id, body] of this.bodies)
+        if (body === obj) {
+          target = head
+            ? this.lampHandle
+            : (this.papers.get(id)?.element.querySelector("article") ??
+              this.button(id as DeskObject));
+          break;
+        }
     }
-  }
-
-  private positionPaper(paper: Paper): void {
-    const x = THREE.MathUtils.lerp(
-      this.workspace.left,
-      this.workspace.right,
-      paper.x,
-    );
-    const z = THREE.MathUtils.lerp(
-      this.workspace.back,
-      this.workspace.front,
-      paper.y,
-    );
-    paper.object.position.set(x, PAPER_Y + paper.elevation, z);
-    paper.shadow.position.set(
-      x,
-      PAPER_Y + paper.elevation - PAPER_THICKNESS / 2 - 0.0002,
-      z,
-    );
-    paper.object.scale.setScalar(0.01 * this.paperScale);
-    paper.shadow.scale.set(this.paperScale, this.paperScale, 1);
-    this.illuminatePaper(paper);
-  }
-
-  private illuminatePaper(paper: Paper): void {
-    let pool = 0;
-    if (this.lighting.lampOn) {
-      this.lightSample.copy(paper.object.position).sub(this.bulb.position);
-      const distanceSquared = this.lightSample.lengthSq();
-      const cosine = this.lightSample.normalize().dot(this.lampDirection);
-      const edge = Math.cos(this.bulb.angle);
-      const center = Math.cos(this.bulb.angle * (1 - this.bulb.penumbra));
-      const falloff = THREE.MathUtils.smoothstep(cosine, edge, center);
-      pool =
-        (this.bulb.intensity * falloff * Math.max(0, -this.lightSample.y)) /
-        Math.max(distanceSquared, 0.01);
+    // The pencil is narrower than a fingertip. Allow its adjacent gap,
+    // but never intercept another visible object or note.
+    if (
+      !hit &&
+      this.stationery.visible &&
+      event.target === this.button("stationery")
+    ) {
+      const point = this.stationery.worldToLocal(this.intersection.clone());
+      if (point.x >= 1.02 && point.x <= 1.65 && Math.abs(point.z) < 1.45)
+        return;
     }
-    // CSS3D cannot receive GPU lighting. Sample the same Lambertian irradiance at
-    // each sheet center, then approximate ACES + sRGB instead of dimming linear
-    // irradiance directly in CSS (which made lit sheets almost black).
-    const room =
-      this.roomAmbient.intensity +
-      this.roomSun.intensity * 0.83 +
-      this.roomFill.intensity * 0.51;
-    const exposed =
-      (((room + pool) * 0.82) / Math.PI) * this.renderer.toneMappingExposure;
-    const mapped = THREE.MathUtils.clamp(
-      (exposed * (2.51 * exposed + 0.03)) /
-        (exposed * (2.43 * exposed + 0.59) + 0.14),
-      0,
-      1,
+    if (target?.contains(event.target as Node)) return;
+    event.stopPropagation();
+    if (!target) return;
+    const init = {
+      bubbles: true,
+      cancelable: true,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      button: event.button,
+      detail: event.detail,
+    };
+    target.dispatchEvent(
+      event instanceof PointerEvent
+        ? new PointerEvent(event.type, {
+            ...init,
+            pointerId: event.pointerId,
+            pointerType: event.pointerType,
+          })
+        : new MouseEvent(event.type, init),
     );
-    const srgb =
-      mapped <= 0.0031308
-        ? mapped * 12.92
-        : 1.055 * Math.pow(mapped, 1 / 2.4) - 0.055;
-    const brightness = Math.max(0.055, srgb / 0.94);
-    const warmth = (0.24 * pool) / Math.max(room + pool, 0.001);
-    paper.element.style.filter = `brightness(${brightness.toFixed(3)}) sepia(${warmth.toFixed(3)})`;
-    // GPU shadows stop at the opaque CSS3D surface. A small, light-directed
-    // contact shadow in that same HTML layer can also land on lower sheets.
-    const sun = this.roomSun.intensity * 0.83;
-    const direct = sun + pool;
-    const lift =
-      this.draggingNote !== null &&
-      this.papers.get(this.draggingNote) === paper;
-    const height = lift ? 18.5 : 6;
-    const lampHeight = Math.max(
-      this.bulb.position.y - paper.object.position.y,
-      0.2,
-    );
-    const worldX =
-      (sun * (-this.roomSun.position.x / this.roomSun.position.y) +
-        pool *
-          THREE.MathUtils.clamp(
-            (paper.object.position.x - this.bulb.position.x) / lampHeight,
-            -1.4,
-            1.4,
-          )) /
-      Math.max(direct, 0.001);
-    const worldZ =
-      (sun * (-this.roomSun.position.z / this.roomSun.position.y) +
-        pool *
-          THREE.MathUtils.clamp(
-            (paper.object.position.z - this.bulb.position.z) / lampHeight,
-            -1.4,
-            1.4,
-          )) /
-      Math.max(direct, 0.001);
-    const angle = paper.object.rotation.z;
-    const x = height * (worldX * Math.cos(angle) - worldZ * Math.sin(angle));
-    const y = height * (worldX * Math.sin(angle) + worldZ * Math.cos(angle));
-    const opacity = Math.min(
-      0.4,
-      (0.55 * direct) / Math.max(room + pool, 0.001),
-    );
-    paper.element.style.setProperty(
-      "--paper-contact-shadow",
-      `${x.toFixed(2)}px ${y.toFixed(2)}px ${lift ? 10 : 4.5}px rgba(29, 20, 9, ${opacity.toFixed(3)})`,
-    );
-  }
+  };
 
-  private resize(): void {
-    if (this.disposed) return;
+  private resize() {
     this.finishObjectDrag(true);
     this.finishLampDrag(true);
     this.width = Math.max(this.host.clientWidth, 1);
     this.height = Math.max(this.host.clientHeight, 1);
     const aspect = this.width / this.height;
-    const width = Math.max(7.2, this.width / 80);
-    const height = width / aspect;
-    const depth = height / (24 / Math.hypot(24, 10.5));
-    this.camera.left = -width / 2;
-    this.camera.right = width / 2;
-    this.camera.top = height / 2;
-    this.camera.bottom = -height / 2;
+    const halfHeight = Math.max(6.4,6.8/aspect,Math.min(10,11.3/aspect));
+    this.camera.top = halfHeight;
+    this.camera.bottom = -halfHeight;
+    this.camera.left = -halfHeight * aspect;
+    this.camera.right = halfHeight * aspect;
     this.camera.updateProjectionMatrix();
-    this.table.scale.set(width + 4, 1, depth + 4);
-    // Box UVs are normalized, so retain the same physical grain density as the original timber.
-    for (const texture of this.textures.values())
-      texture.repeat.set((width + 4) / 20.2, (depth + 4) / 9.8);
-    this.paperScale = this.width < 600 ? 1.5 : 1;
-    this.propScale = this.width < 600 ? 0.56 : 0.7;
-    const aimScale = width / (this.width * 6 * this.propScale);
+    // Project the entire viewport onto y=0, including the foreshortened
+    // depth. Keep a narrow margin for the raised silhouettes at the back.
+    const width=2*this.camera.right;
+    const depth=2*halfHeight/Math.abs(this.camera.getWorldDirection(this.projected).y);
+    this.table.scale.set(width+.2,1,depth+.2);
+    this.deskWidth=width-.24;
+    this.deskDepth=depth-1.05;
+    this.physics?.resize(this.deskWidth,this.deskDepth);
+    for(const texture of this.textures.values())this.fitGrain(texture);
+    const radius=Math.max(14,Math.hypot(width,depth)*.52);
+    const shadow=this.roomSun.shadow.camera;
+    Object.assign(shadow,{left:-radius,right:radius,top:radius,bottom:-radius});
+    shadow.updateProjectionMatrix();
+    const aimScale = halfHeight / (this.height * 3);
     this.lampAimRight
       .setFromMatrixColumn(this.camera.matrixWorld, 0)
       .multiplyScalar(aimScale);
     this.lampAimDown
       .setFromMatrixColumn(this.camera.matrixWorld, 1)
       .multiplyScalar(-aimScale);
-    const halfPaper = (PAPER_WIDTH * this.paperScale) / 2;
-    const halfPaperDepth = (PAPER_HEIGHT * this.paperScale) / 2;
-    this.workspace.left = -width / 2 + halfPaper + 0.2;
-    this.workspace.right = width / 2 - halfPaper - 0.2;
-    this.workspace.back = -depth / 2 + halfPaperDepth + 1.25;
-    this.workspace.front = depth / 2 - halfPaperDepth - 0.3;
-    const scale = this.propScale;
-    this.setObjectBounds(
-      "folder",
-      width,
-      depth,
-      1.6 * scale + 0.3,
-      1.6 * scale + 0.3,
-      2 * scale + 1,
-      2 * scale + 0.3,
-    );
-    this.setObjectBounds(
-      "trash",
-      width,
-      depth,
-      1.15 * scale + 0.3,
-      1.15 * scale + 0.3,
-      (1.1 + (1.7 * 10.5) / 24) * scale + 0.3,
-      1.05 * scale + 0.3,
-    );
-    // Include the raised head's projection and its full aiming sweep, not just
-    // the base footprint. Original near-corner defaults retain their composition.
-    this.setObjectBounds(
-      "lamp",
-      width,
-      depth,
-      2 * scale + 0.3,
-      1.05 * scale + 0.35,
-      Math.max(2.5, 2.5 * scale + 0.3),
-      1.5 * scale + 0.3,
-    );
-    const footprint = this.stationeryBounds;
-    this.setObjectBounds(
-      "stationery",
-      width,
-      depth,
-      -footprint.min.x * scale + 0.3,
-      footprint.max.x * scale + 0.3,
-      (-footprint.min.z + footprint.max.y * (10.5 / 24)) * scale + 0.3,
-      footprint.max.z * scale + 0.3,
-    );
-    for (const object of DESK_OBJECTS)
-      this.positionObject(object, this.layoutReady);
-    for (const paper of this.papers.values()) this.positionPaper(paper);
     this.renderer.setSize(this.width, this.height);
-    this.css.setSize(this.width, this.height);
     this.requestRender();
   }
-
   private projectButton(
-    button: HTMLButtonElement,
+    button: HTMLElement,
     anchor: THREE.Vector3,
     width: number,
     height: number,
-  ): void {
-    this.projected.copy(anchor).project(this.camera);
-    const pixelsPerUnit = this.width / (this.camera.right - this.camera.left);
-    button.style.left = `${(this.projected.x * 0.5 + 0.5) * this.width}px`;
-    button.style.top = `${(-this.projected.y * 0.5 + 0.5) * this.height}px`;
-    button.style.width = `${Math.max(44, width * pixelsPerUnit)}px`;
-    button.style.height = `${Math.max(44, height * pixelsPerUnit)}px`;
-    button.style.zIndex = String(
-      Math.round(1000 + anchor.y * 24 + anchor.z * 10.5),
-    );
+    paper = false,
+  ) {
+    const projected = this.projected.copy(anchor).project(this.camera);
+    const depth = -this.projectedTarget
+      .copy(anchor)
+      .applyMatrix4(this.camera.matrixWorldInverse).z;
+    const pixels = this.height / (this.camera.top - this.camera.bottom);
+    button.style.left = ((projected.x + 1) * this.width) / 2 + "px";
+    button.style.top = ((1 - projected.y) * this.height) / 2 + "px";
+    if (paper)
+      button.style.transform =
+        "translate(-50%,-50%) scale(" + pixels / 100 + ")";
+    else {
+      button.style.width = Math.max(44, width * pixels) + "px";
+      button.style.height = Math.max(44, height * pixels) + "px";
+    }
+    button.style.zIndex = String(Math.round(10000 - depth * 100));
   }
 
-  private requestRender(): void {
+  private requestRender() {
     if (this.disposed || this.frame !== null) return;
-    this.frame = requestAnimationFrame(() => {
+    this.frame = requestAnimationFrame((now) => {
       this.frame = null;
       if (this.disposed) return;
-      this.renderer.render(this.scene, this.camera);
-      this.css.render(this.domScene, this.camera);
-      for (const [location, button] of this.buttons)
+      const dt = Math.min(0.1, (now - this.lastFrame) / 1000);
+      this.lastFrame = now;
+      let moving = this.physics?.step(dt) ?? false;
+      for (const [id, paper] of this.papers) {
+        // Keep the physical stack intact while showing this sheet up close.
+        paper.material.visible = id !== this.foregroundNote;
+        paper.object.castShadow = paper.material.visible;
+        const held = this.draggingNote === id;
+        if (
+          paper.flex(
+            Math.min(dt, 0.035),
+            held,
+            held ? this.physics!.pressure(id) : undefined,
+          )
+        )
+          moving = true;
+        paper.element.style.visibility = paper.object.visible
+          ? "visible"
+          : "hidden";
         this.projectButton(
-          button,
-          this.labelAnchors[location],
-          (location === "folder" ? 3.15 : 2.5) * this.propScale,
-          (location === "folder" ? 3.8 : 3) * this.propScale,
+          paper.element,
+          paper.object.position,
+          3.2,
+          2.7,
+          true,
         );
-      this.projectedTarget
-        .copy(this.stationeryCenter)
-        .multiplyScalar(this.propScale)
-        .add(this.stationery.position);
-      this.projectButton(
-        this.actionButtons.get("create")!,
-        this.projectedTarget,
-        (this.stationerySize.x + 0.1) * this.propScale,
-        ((this.stationerySize.z * 24 + this.stationerySize.y * 10.5) /
-          Math.hypot(24, 10.5) +
-          0.1) *
-          this.propScale,
-      );
-      this.projectedTarget.copy(this.lamp.position);
-      this.projectedTarget.y += 0.12 * this.propScale;
-      this.projectButton(
-        this.actionButtons.get("lamp")!,
-        this.projectedTarget,
-        2 * this.propScale,
-        1.9 * this.propScale,
-      );
-      this.projectedTarget
-        .copy(this.lampPivot)
-        .addScaledVector(this.lampDirection, 0.35 * this.propScale);
+      }
+      if (moving) this.requestRender();
+      else if (this.dirty && !this.draggingNote && !this.objectGesture)
+        this.persist();
+      this.applyLighting();
+
+      for (const id of DESK_OBJECTS) {
+        const obj = this.objectGroup(id),
+          button = this.button(id);
+        button.style.visibility = obj.visible ? "visible" : "hidden";
+        if (id === "folder" || id === "trash") {
+          const highlight = this.highlightMeshes.get(id)!;
+          highlight.position.set(obj.position.x, 0.025, obj.position.z);
+          highlight.rotation.y = obj.rotation.y;
+        }
+        if (id === "trash") {
+          const tipped = this.physics?.isTipped(id);
+          button.title = tipped
+            ? "雙擊扶正垃圾桶"
+            : "垃圾桶：點擊開啟，拖曳移動";
+          button.setAttribute(
+            "aria-label",
+            tipped ? "扶正垃圾桶" : "開啟垃圾桶，查看暫存的紙條",
+          );
+        }
+        const anchor = obj.localToWorld(
+          new THREE.Vector3(0, id === "trash" ? 1.18 : 0.14, 0),
+        );
+        const [w, h] = {
+          folder: [3, 3.15],
+          trash: [2.2, 2.6],
+          lamp: [1.95, 1.65],
+          stationery: [3, 2.15],
+        }[id];
+        this.projectButton(button, anchor, w, h);
+      }
+      this.lampHandle.style.visibility = this.lamp.visible
+        ? "visible"
+        : "hidden";
       this.projectButton(
         this.lampHandle,
-        this.projectedTarget,
-        1.8 * this.propScale,
-        1.8 * this.propScale,
+        this.lampPivot.clone().addScaledVector(this.lampDirection, 0.35),
+        1.6,
+        1.6,
       );
+      this.renderer.render(this.scene, this.camera);
     });
   }
 
   private applyLighting(): void {
     const { roomOn, lampOn } = this.lighting;
-    this.roomAmbient.intensity = roomOn ? 1.2 : 0;
-    this.roomSun.intensity = roomOn ? 2.2 : 0;
-    this.roomFill.intensity = roomOn ? 0.35 : 0;
-    this.bulb.intensity = lampOn ? 220 : 0;
+    this.roomAmbient.intensity = roomOn
+      ? 0.7
+      : lampOn && this.lamp.visible
+        ? 0.12
+        : 0;
+    this.roomSun.intensity = roomOn ? 1.85 : 0;
+    this.roomFill.intensity = roomOn ? 0.26 : 0;
+    this.scene.environmentIntensity = roomOn
+      ? 0.42
+      : lampOn && this.lamp.visible
+        ? 0.18
+        : 0;
+    this.bulb.intensity = lampOn && this.lamp.visible ? 130 : 0;
     this.diffuserMaterial.emissiveIntensity = lampOn ? 1.5 : 0;
-    const heading =
-      Math.atan2(-this.lamp.position.x, -this.lamp.position.z) +
-      THREE.MathUtils.degToRad(this.lampAzimuth);
+    const heading = THREE.MathUtils.degToRad(this.lampAzimuth);
     const pitch = THREE.MathUtils.degToRad(this.lampTilt);
     this.lampDirection.set(
       Math.sin(heading) * Math.cos(pitch),
@@ -1151,370 +1135,430 @@ export class DeskScene {
       this.downward,
       this.lampDirection,
     );
+    this.lampDirection.applyQuaternion(this.lamp.quaternion);
     this.lamp.updateMatrixWorld(true);
     this.lampHead.getWorldPosition(this.lampPivot);
     // The emitter starts beyond the open shade/diffuser: the lamp cannot shadow its own beam.
     this.bulb.position
       .copy(this.lampPivot)
-      .addScaledVector(this.lampDirection, 0.7 * this.propScale);
+      .addScaledVector(this.lampDirection, 0.7);
     this.bulb.target.position
       .copy(this.bulb.position)
       .addScaledVector(this.lampDirection, 20);
     this.actionButtons
       .get("lamp")
       ?.setAttribute("aria-pressed", String(lampOn));
-    for (const paper of this.papers.values()) this.illuminatePaper(paper);
+    this.updateBounce();
+  }
+
+  private readonly woodBounce = new THREE.PointLight(0xffae6b, 0, 8, 2);
+
+  // Approximate one diffuse bounce from the spot's footprint on the desktop.
+  private updateBounce(): void {
+    const bounce = this.woodBounce;
+    bounce.intensity = 0;
+    const down = -this.lampDirection.y;
+    if (down <= 0 || this.bulb.position.y <= 0) return;
+    const distance = this.bulb.position.y / down;
+    bounce.position
+      .copy(this.bulb.position)
+      .addScaledVector(this.lampDirection, distance);
+    const edge = Math.min(
+      this.deskWidth/2 - Math.abs(bounce.position.x),
+      this.deskDepth/2 - Math.abs(bounce.position.z),
+    );
+    bounce.position.y = -0.9;
+    bounce.intensity =
+      ((0.13 * this.bulb.intensity * down) / (distance * distance + 1)) *
+      THREE.MathUtils.smoothstep(edge, -1, 1);
   }
 
   private buildLighting(): void {
     const sun = this.roomSun;
-    sun.position.set(-8, 15, -6);
+    sun.position.set(-14, 19, -9);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
-    sun.shadow.camera.left = -25;
-    sun.shadow.camera.right = 25;
-    sun.shadow.camera.top = 25;
-    sun.shadow.camera.bottom = -25;
-    sun.shadow.camera.near = 0.5;
-    sun.shadow.camera.far = 55;
-    sun.shadow.normalBias = 0.018;
-    sun.shadow.bias = -0.00025;
-    sun.shadow.radius = 3;
+    Object.assign(sun.shadow.camera, {
+      left: -14,
+      right: 14,
+      top: 14,
+      bottom: -14,
+      near: 0.5,
+      far: 48,
+    });
+    sun.shadow.camera.updateProjectionMatrix();
+    sun.shadow.normalBias = 0.012;
+    sun.shadow.bias = -0.00008;
+    sun.shadow.radius = 2;
     this.roomFill.position.set(6, 7, 10);
+    this.roomFill.color.setHex(0xd4e4ff);
+    this.roomAmbient.groundColor.setHex(0xaa724c);
     this.bulb.castShadow = true;
     this.bulb.shadow.mapSize.set(2048, 2048);
-    this.bulb.shadow.camera.near = 0.1;
-    this.bulb.shadow.camera.far = 60;
-    this.bulb.shadow.normalBias = 0.012;
-    this.bulb.shadow.bias = -0.0001;
-    this.bulb.shadow.radius = 2;
+    this.bulb.shadow.camera.near = 0.08;
+    this.bulb.shadow.normalBias = 0.008;
+    this.bulb.shadow.bias = -0.000014;
+    this.bulb.shadow.radius = 1.3;
     this.scene.add(
       this.roomAmbient,
       sun,
       this.roomFill,
       this.bulb,
       this.bulb.target,
+      this.woodBounce,
     );
+
+    // A cool window and a warm wall give polished fittings distinct reflections.
+    const sky = this.surface(512, 256);
+    const gradient = sky.createLinearGradient(0, 0, 0, 256);
+    gradient.addColorStop(0, "#f3ede4");
+    gradient.addColorStop(0.43, "#978f81");
+    gradient.addColorStop(0.51, "#3d362d");
+    gradient.addColorStop(1, "#bc875c");
+    sky.fillStyle = gradient;
+    sky.fillRect(0, 0, 512, 256);
+    sky.fillStyle = "#f6fbff";
+    for (let i = 0; i < 3; i++) sky.fillRect(288 + 22 * i, 46, 20, 78);
+    sky.fillStyle = "#fff1cb";
+    sky.fillRect(57, 78, 16, 50);
+    const environment = new THREE.CanvasTexture(sky.canvas);
+    environment.mapping = THREE.EquirectangularReflectionMapping;
+    environment.colorSpace = THREE.SRGBColorSpace;
+    this.scene.environment = environment;
   }
 
-  private roundedShape(
-    width: number,
-    height: number,
-    radius: number,
-  ): THREE.Shape {
-    const x = -width / 2,
-      y = -height / 2;
-    const shape = new THREE.Shape();
-    shape.moveTo(x + radius, y);
-    shape.lineTo(x + width - radius, y);
-    shape.quadraticCurveTo(x + width, y, x + width, y + radius);
-    shape.lineTo(x + width, y + height - radius);
-    shape.quadraticCurveTo(
-      x + width,
-      y + height,
-      x + width - radius,
-      y + height,
-    );
-    shape.lineTo(x + radius, y + height);
-    shape.quadraticCurveTo(x, y + height, x, y + height - radius);
-    shape.lineTo(x, y + radius);
-    shape.quadraticCurveTo(x, y, x + radius, y);
-    return shape;
+  private surface(width: number, height: number) {
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("無法建立桌面材質");
+    return context;
   }
 
-  private solid(
-    width: number,
-    depth: number,
-    thickness: number,
-    radius: number,
-    material: THREE.Material | THREE.Material[],
-  ): THREE.Mesh {
-    const geometry = new THREE.ExtrudeGeometry(
-      this.roundedShape(width, depth, radius),
-      {
-        depth: thickness,
-        bevelEnabled: true,
-        bevelSegments: 3,
-        steps: 1,
-        bevelSize: Math.min(0.045, thickness * 0.22),
-        bevelThickness: Math.min(0.045, thickness * 0.22),
-        curveSegments: 8,
-      },
-    );
-    geometry.rotateX(-Math.PI / 2);
+  private place(
+    parent: THREE.Object3D,
+    geometry: THREE.BufferGeometry,
+    material: THREE.Material,
+    x = 0,
+    y = 0,
+    z = 0,
+  ) {
     const mesh = new THREE.Mesh(geometry, material);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
+    mesh.castShadow = mesh.receiveShadow = true;
+    mesh.position.set(x, y, z);
+    parent.add(mesh);
     return mesh;
   }
 
+  private ring(
+    parent: THREE.Object3D,
+    material: THREE.Material,
+    radius: number,
+    thickness: number,
+    y: number,
+  ) {
+    const mesh = this.place(
+      parent,
+      new THREE.TorusGeometry(radius, thickness, 10, 64),
+      material,
+      0,
+      y,
+    );
+    mesh.rotation.x = Math.PI / 2;
+  }
+
+  private turned(
+    parent: THREE.Object3D,
+    material: THREE.Material,
+    profile: [number, number][],
+  ) {
+    const points = profile.map(([radius, y]) => new THREE.Vector2(radius, y));
+    return this.place(parent, new THREE.LatheGeometry(points, 64), material);
+  }
+
+  // Fine paper fibres and machined striations break up specular highlights.
+  private finish(color: number, roughness: number, metalness = 0) {
+    const ctx = this.surface(256, 256);
+    const random = this.grainRandom(color);
+    ctx.fillStyle = "#ddd";
+    ctx.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 3600; i++) {
+      const x = random() * 256,
+        y = random() * 256;
+      ctx.strokeStyle = random() > 0.5 ? "#ffffff63" : "#421e0a30";
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(
+        x + random() * (metalness ? 64 : 5),
+        y + (metalness ? 0 : random() * 8 - 4),
+      );
+      ctx.stroke();
+    }
+    const texture = new THREE.CanvasTexture(ctx.canvas);
+    texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+    const material = new THREE.MeshStandardMaterial({
+      color,
+      roughness,
+      metalness,
+      map: texture,
+      bumpMap: texture,
+      bumpScale: 0.012,
+    });
+    material.addEventListener("dispose", () => texture.dispose());
+    return material;
+  }
+
   private buildTable(): void {
-    this.table.position.y = -0.3;
-    this.table.receiveShadow = true;
+    this.table.receiveShadow=true;
+    this.topMaterial.roughness=.56;
+    this.topMaterial.bumpScale=.012;
     this.scene.add(this.table);
+  }
+  private fitGrain(texture:THREE.CanvasTexture){
+    texture.wrapS=texture.wrapT=THREE.MirroredRepeatWrapping;
+    texture.repeat.set(this.table.scale.x/22,this.table.scale.z/13);
+    texture.offset.set((1-texture.repeat.x)/2,(1-texture.repeat.y)/2);
   }
 
   private buildFolder(): void {
     const group = new THREE.Group();
-    group.position.set(-8, 0.035, -2.0);
-    group.rotation.y = -0.055;
     this.scene.add(group);
     this.props.set("folder", group);
-    const backMaterial = new THREE.MeshStandardMaterial({
-      color: 0x858b68,
-      roughness: 0.95,
-    });
-    const frontMaterial = new THREE.MeshStandardMaterial({
-      color: 0xa3a783,
-      roughness: 0.94,
-    });
-    const back = this.solid(2.95, 3.55, 0.035, 0.08, backMaterial);
-    group.add(back);
-    const tab = this.solid(1.02, 0.43, 0.03, 0.075, backMaterial);
-    tab.position.set(-0.75, 0.005, -1.87);
-    group.add(tab);
-    const paperMaterial = new THREE.MeshStandardMaterial({
-      color: 0xf2eddd,
-      roughness: 1,
-    });
-    for (let i = 0; i < 3; i++) {
-      const sheet = this.solid(2.7, 3.3, 0.014, 0.035, paperMaterial);
-      sheet.position.set(0.025 * i, 0.055 + i * 0.025, -0.065 + i * 0.025);
-      sheet.rotation.y = (i - 1) * 0.018;
-      group.add(sheet);
+    const cover = this.finish(0x8d9b6a, 0.9);
+    const spine = this.finish(0x66724d, 0.93);
+    const stock = this.finish(0xfaf2df, 0.97);
+    const board = (w: number, d: number, h: number) =>
+      new RoundedBoxGeometry(w, h, d, 2, h * 0.46);
+    this.place(group, board(2.95, 3.55, 0.036), spine, 0, 0.018);
+    this.place(group, board(1.09, 0.4, 0.034), spine, -0.75, 0.017, -1.885);
+    this.place(group, board(0.83, 0.15, 0.006), stock, -0.75, 0.037, -1.94);
+    for (let i = 0; i < 5; i++) {
+      const page = this.place(
+        group,
+        board(2.79, 3.37, 0.022),
+        stock,
+        0.014 * i,
+        0.047 + i * 0.022,
+        -0.055 + i * 0.012,
+      );
+      page.rotation.y = (i - 2) * 0.012;
     }
-    const front = this.solid(2.95, 3.36, 0.04, 0.08, frontMaterial);
-    front.position.set(0, 0.145, 0.1);
-    group.add(front);
-    const binding = new THREE.Mesh(
-      new THREE.BoxGeometry(2.8, 0.018, 0.045),
-      new THREE.MeshStandardMaterial({ color: 0x737b57, roughness: 1 }),
+    this.place(group, board(2.95, 3.28, 0.044), cover, 0, 0.168, 0.135);
+    this.place(group, board(2.95, 0.065, 0.19), spine, 0, 0.095, 1.743);
+    this.place(group, board(2.83, 0.021, 0.004), spine, 0, 0.192, 1.6);
+    const label = this.place(
+      group,
+      board(1.32, 0.49, 0.008),
+      stock,
+      -0.49,
+      0.194,
+      -0.86,
     );
-    binding.position.set(0, 0.2, 1.62);
-    group.add(binding);
-    const sticker = this.solid(
-      1.3,
-      0.48,
-      0.006,
-      0.015,
-      new THREE.MeshStandardMaterial({ color: 0xebe4cf, roughness: 1 }),
-    );
-    sticker.position.set(-0.45, 0.192, -0.76);
-    group.add(sticker);
-    this.addHighlight("folder", 3.35, 4.12, -8, -2.0);
+    label.rotation.y = -0.018;
+    for (const z of [-0.06, 0.06])
+      this.place(label, board(1.12, 0.009, 0.002), spine, 0, 0.005, z);
+    const wear = new THREE.MeshStandardMaterial({
+      color: 0xc6bb91,
+      roughness: 0.98,
+    });
+    for (const [x, length] of [
+      [-1.27, 0.26],
+      [-0.92, 0.12],
+      [0.68, 0.24],
+      [1.19, 0.47],
+    ])
+      this.place(group, board(length, 0.016, 0.007), wear, x, 0.184, -1.494);
+    this.addHighlight("folder", 3.35, 4.12, -8, -2);
   }
 
   private buildWastebasket(): void {
     const group = new THREE.Group();
-    group.position.set(8.05, 0.03, 3.15);
     this.scene.add(group);
     this.props.set("trash", group);
-    const metal = new THREE.MeshStandardMaterial({
-      color: 0x88877a,
-      metalness: 0.72,
-      roughness: 0.39,
-    });
-    const dark = new THREE.MeshStandardMaterial({
-      color: 0x565b53,
-      metalness: 0.58,
-      roughness: 0.55,
-    });
-    const base = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.76, 0.72, 0.09, 40),
+    const metal = this.finish(0xb0b5ab, 0.31, 0.74);
+    const dark = this.finish(0x555e59, 0.5, 0.46);
+    this.place(
+      group,
+      new THREE.CylinderGeometry(0.77, 0.735, 0.135, 64),
       dark,
+      0,
+      0.0675,
     );
-    base.position.y = 0.065;
-    base.receiveShadow = true;
-    base.castShadow = true;
-    group.add(base);
-    for (const [radius, y, thickness] of [
-      [0.77, 0.15, 0.036],
-      [1.0, 1.62, 0.06],
-      [1.0, 1.54, 0.024],
-    ] as const) {
-      const rim = new THREE.Mesh(
-        new THREE.TorusGeometry(radius, thickness, 8, 56),
-        metal,
-      );
-      rim.rotation.x = Math.PI / 2;
-      rim.position.y = y;
-      rim.castShadow = true;
-      group.add(rim);
-    }
-    const start = new THREE.Vector3(),
-      end = new THREE.Vector3();
-    for (let i = 0; i < 36; i++) {
-      const angle = (i / 36) * Math.PI * 2;
-      start.set(Math.cos(angle) * 0.77, 0.13, Math.sin(angle) * 0.77);
-      end.set(Math.cos(angle) * 0.99, 1.6, Math.sin(angle) * 0.99);
-      this.addRod(group, start, end, 0.012, metal);
-    }
-    for (let i = 1; i < 10; i++) {
-      const t = i / 10;
-      const ring = new THREE.Mesh(
-        new THREE.TorusGeometry(0.77 + 0.23 * t, 0.009, 5, 48),
-        metal,
-      );
-      ring.rotation.x = Math.PI / 2;
-      ring.position.y = 0.13 + 1.47 * t;
-      group.add(ring);
-    }
-    // A dark open interior and sparse wirework keep this recognizably a bin, not a solid cylinder.
+    this.ring(group, metal, 0.765, 0.034, 0.135);
+    this.ring(group, metal, 1, 0.06, 1.62);
+    this.ring(group, dark, 0.99, 0.024, 1.545);
+    // A perforated metal sleeve shares its diamond cutouts with both shadow passes.
+    const mask = this.surface(128, 128);
+    mask.fillStyle = "black";
+    mask.fillRect(0, 0, 128, 128);
+    mask.strokeStyle = "white";
+    mask.lineWidth = 15;
+    mask.beginPath();
+    mask.moveTo(0, 0);
+    mask.lineTo(128, 128);
+    mask.moveTo(128, 0);
+    mask.lineTo(0, 128);
+    mask.stroke();
+    const mesh = this.finish(0x858d85, 0.4, 0.63);
+    const texture = new THREE.CanvasTexture(mask.canvas);
+    texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+    texture.repeat.set(22, 6);
+    texture.anisotropy = 4;
+    mesh.alphaMap = texture;
+    mesh.alphaTest = 0.41;
+    mesh.side = THREE.DoubleSide;
+    mesh.addEventListener("dispose", () => texture.dispose());
+    this.place(
+      group,
+      new THREE.CylinderGeometry(1, 0.765, 1.5, 64, 1, true),
+      mesh,
+      0,
+      0.87,
+    );
     this.addHighlight("trash", 2.65, 2.65, 8.05, 3.15);
   }
 
   private buildLamp(): void {
     const group = this.lamp;
     this.scene.add(group);
-    const brass = new THREE.MeshStandardMaterial({
-      color: 0x9f8759,
-      roughness: 0.34,
-      metalness: 0.75,
-    });
-    const enamel = new THREE.MeshStandardMaterial({
-      color: 0x465248,
-      roughness: 0.38,
-      metalness: 0.4,
-    });
-    const base = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.88, 0.95, 0.16, 48),
-      enamel,
-    );
-    base.position.y = 0.09;
-    base.castShadow = true;
-    base.receiveShadow = true;
-    group.add(base);
-    this.addRod(
+    const brass = this.finish(0xe1ab62, 0.3, 0.76);
+    const enamel = this.finish(0x345f59, 0.27, 0.28);
+    this.turned(group, enamel, [
+      [0, 0],
+      [0.89, 0],
+      [0.94, 0.035],
+      [0.95, 0.09],
+      [0.934, 0.15],
+      [0.87, 0.19],
+      [0.51, 0.21],
+      [0.24, 0.22],
+      [0, 0.22],
+    ]);
+    this.ring(group, brass, 0.943, 0.014, 0.073);
+    this.place(
       group,
-      new THREE.Vector3(0, 0.16, 0),
-      new THREE.Vector3(0.15, 2.35, 0),
-      0.045,
+      new THREE.CylinderGeometry(0.155, 0.24, 0.17, 40),
       brass,
+      0,
+      0.277,
     );
-    this.addRod(
+    this.place(
       group,
-      new THREE.Vector3(0.15, 2.35, 0),
-      new THREE.Vector3(-0.9, 3.45, 0.45),
-      0.052,
+      new THREE.CylinderGeometry(0.093, 0.093, 0.08, 28),
       brass,
+      0.46,
+      0.242,
+      0.34,
     );
-    for (const position of [
-      new THREE.Vector3(0.15, 2.35, 0),
-      new THREE.Vector3(-0.9, 3.45, 0.45),
-    ]) {
-      const joint = new THREE.Mesh(
-        new THREE.SphereGeometry(0.11, 16, 12),
+    const elbow = new THREE.Vector3(0.15, 2.35, 0);
+    const pivot = new THREE.Vector3(-0.9, 3.45, 0.45);
+    this.addRod(group, new THREE.Vector3(0, 0.22, 0), elbow, 0.075, brass, 20);
+    this.addRod(group, elbow, pivot, 0.075, brass, 20);
+    for (const anchor of [elbow, pivot]) {
+      this.place(
+        group,
+        new THREE.SphereGeometry(0.143, 24, 16),
+        enamel,
+      ).position.copy(anchor);
+      this.place(
+        group,
+        new THREE.CylinderGeometry(0.082, 0.082, 0.29, 24),
         brass,
-      );
-      joint.position.copy(position);
-      group.add(joint);
+        anchor.x,
+        anchor.y,
+        anchor.z,
+      ).rotation.x = Math.PI / 2;
     }
-    const shade = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.24, 0.77, 0.62, 40, 1, true),
-      new THREE.MeshStandardMaterial({
-        color: 0x475448,
-        roughness: 0.4,
-        metalness: 0.35,
-        side: THREE.DoubleSide,
-      }),
+    const head = this.lampHead;
+    head.position.copy(pivot);
+    group.add(head);
+    this.place(
+      head,
+      new THREE.CylinderGeometry(0.157, 0.205, 0.22, 32),
+      brass,
+      0,
+      0.04,
     );
-    this.lampHead.position.set(-0.9, 3.45, 0.45);
-    group.add(this.lampHead);
-    shade.position.y = -0.31;
-    shade.receiveShadow = true;
-    this.lampHead.add(shade);
-    const diffuser = new THREE.Mesh(
-      new THREE.CircleGeometry(0.68, 40),
+    this.turned(head, enamel, [
+      [0.77, -0.62],
+      [0.76, -0.56],
+      [0.64, -0.33],
+      [0.49, -0.15],
+      [0.36, -0.054],
+      [0.25, -0.018],
+      [0.19, -0.014],
+      [0, -0.014],
+    ]);
+    this.ring(head, brass, 0.755, 0.024, -0.614);
+    const diffuser = this.place(
+      head,
+      new THREE.CircleGeometry(0.746, 64),
       this.diffuserMaterial,
+      0,
+      -0.617,
     );
     diffuser.rotation.x = Math.PI / 2;
-    diffuser.position.y = -0.625;
-    this.lampHead.add(diffuser);
+    diffuser.castShadow = diffuser.receiveShadow = false;
   }
 
   private buildStationery(): void {
     this.scene.add(this.stationery);
-    const stock = new THREE.MeshStandardMaterial({
-      color: 0xe6ce83,
-      roughness: 0.95,
-    });
-    const sheet = new THREE.MeshStandardMaterial({
-      color: 0xffe7a0,
-      roughness: 1,
-    });
-    const stack = this.solid(2.45, 2, 0.22, 0.045, stock);
-    stack.position.set(-0.25, 0.015, 0);
-    this.stationery.add(stack);
-    for (let index = 0; index < 5; index++) {
-      const page = this.solid(2.45, 2, 0.012, 0.03, sheet);
-      page.position.set(
-        -0.25 + index * 0.009,
-        0.245 + index * 0.017,
-        -index * 0.009,
+    const stock = this.finish(0xd6a24b, 0.91);
+    const sheet = this.finish(0xffdf82, 0.96);
+    this.place(
+      this.stationery,
+      new RoundedBoxGeometry(2.45, 0.23, 2, 2, 0.023),
+      stock,
+      -0.25,
+      0.115,
+    );
+    for (let i = 0; i < 5; i++) {
+      const page = this.place(
+        this.stationery,
+        new RoundedBoxGeometry(2.45, 0.018, 2, 1, 0.008),
+        sheet,
+        -0.25 + i * 0.008,
+        0.239 + i * 0.018,
+        -i * 0.007,
       );
-      page.rotation.y = (index - 2) * 0.012;
-      this.stationery.add(page);
+      page.rotation.y = (i - 2) * 0.012;
     }
     const pencil = new THREE.Group();
-    pencil.position.set(1.28, 0.14, 0);
-    pencil.rotation.y = -0.32;
-    pencil.scale.setScalar(0.82);
+    pencil.position.set(1.28, 0.08, 0);
+    pencil.rotation.y = -0.13;
     this.stationery.add(pencil);
-    const paint = new THREE.MeshStandardMaterial({
-      color: 0xc09555,
-      roughness: 0.58,
-    });
-    const wood = new THREE.MeshStandardMaterial({
-      color: 0xc4a17c,
-      roughness: 0.88,
-    });
-    const graphite = new THREE.MeshStandardMaterial({
-      color: 0x353735,
-      roughness: 0.65,
-    });
-    this.addRod(
-      pencil,
-      new THREE.Vector3(0, 0, -1.25),
-      new THREE.Vector3(0, 0, 1.2),
-      0.055,
-      paint,
-      6,
-    );
-    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.055, 0.28, 6), wood);
-    tip.rotation.x = Math.PI / 2;
-    tip.position.z = 1.34;
-    pencil.add(tip);
-    this.addRod(
-      pencil,
-      new THREE.Vector3(0, 0, 1.45),
-      new THREE.Vector3(0, 0, 1.51),
-      0.014,
-      graphite,
-      6,
-    );
-    this.addRod(
-      pencil,
-      new THREE.Vector3(0, 0, -1.35),
-      new THREE.Vector3(0, 0, -1.2),
-      0.058,
-      new THREE.MeshStandardMaterial({
-        color: 0x9b8c75,
-        metalness: 0.7,
-        roughness: 0.35,
-      }),
-    );
-    this.addRod(
-      pencil,
-      new THREE.Vector3(0, 0, -1.56),
-      new THREE.Vector3(0, 0, -1.35),
-      0.056,
-      new THREE.MeshStandardMaterial({ color: 0xb88175, roughness: 0.9 }),
-    );
-    this.stationeryBounds.setFromObject(this.stationery);
-    this.stationeryBounds.getCenter(this.stationeryCenter);
-    this.stationeryBounds.getSize(this.stationerySize);
+    const paint = this.finish(0xcc6232, 0.43);
+    const wood = this.finish(0xf0c492, 0.86);
+    const graphite = this.finish(0x353735, 0.48);
+    const aluminum = this.finish(0xbcb8af, 0.34, 0.73);
+    const rubber = this.finish(0xc9786d, 0.92);
+    const segment = (
+      from: number,
+      to: number,
+      base: number,
+      end: number,
+      material: THREE.Material,
+      sides = 24,
+    ) => {
+      this.place(
+        pencil,
+        new THREE.CylinderGeometry(end, base, to - from, sides),
+        material,
+        0,
+        0,
+        (from + to) / 2,
+      ).rotation.x = Math.PI / 2;
+    };
+    segment(-1.275, -1.11, 0.076, 0.076, rubber);
+    segment(-1.11, -0.965, 0.081, 0.081, aluminum);
+    for (const z of [-1.09, -1.06, -0.99])
+      segment(z, z + 0.012, 0.085, 0.085, aluminum);
+    segment(-0.965, 0.965, 0.08, 0.08, paint, 6);
+    segment(0.965, 1.21, 0.08, 0.016, wood, 6);
+    segment(1.21, 1.275, 0.016, 0.004, graphite);
   }
-
   private addRod(
     parent: THREE.Object3D,
     start: THREE.Vector3,
@@ -1564,56 +1608,98 @@ export class DeskScene {
     this.highlightMeshes.set(location, mesh);
   }
 
-  private makeWoodTexture(theme: Theme): THREE.CanvasTexture {
-    const canvas = document.createElement("canvas");
-    canvas.width = 1536;
-    canvas.height = 1024;
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("無法建立桌面材質");
-    const palette =
-      theme === "walnut"
-        ? { base: "#76533d", light: "#ba8e61", dark: "#36271f" }
-        : theme === "ivory"
-          ? { base: "#d9d4c2", light: "#f2edda", dark: "#aaa18c" }
-          : { base: "#bb946b", light: "#e6c18b", dark: "#785234" };
-    context.fillStyle = palette.base;
-    context.fillRect(0, 0, 1536, 1024);
-    let seed = 47021;
-    const random = () => {
+  private roundedShape(
+    width: number,
+    height: number,
+    radius: number,
+  ): THREE.Shape {
+    const x = -width / 2,
+      y = -height / 2;
+    const shape = new THREE.Shape();
+    shape.moveTo(x + radius, y);
+    shape.lineTo(x + width - radius, y);
+    shape.quadraticCurveTo(x + width, y, x + width, y + radius);
+    shape.lineTo(x + width, y + height - radius);
+    shape.quadraticCurveTo(
+      x + width,
+      y + height,
+      x + width - radius,
+      y + height,
+    );
+    shape.lineTo(x + radius, y + height);
+    shape.quadraticCurveTo(x, y + height, x, y + height - radius);
+    shape.lineTo(x, y + radius);
+    shape.quadraticCurveTo(x, y, x + radius, y);
+    return shape;
+  }
+
+  private grainRandom(seed: number) {
+    return () => {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
       return seed / 4294967296;
     };
-    // The same deterministic cut of timber is retained across all three finishes.
-    for (let plank = 0; plank < 7; plank++) {
-      const y = (plank / 7) * 1024;
-      context.fillStyle = `rgba(${plank % 2 ? "255,241,210" : "65,43,25"},0.035)`;
-      context.fillRect(0, y, 1536, 1024 / 7);
-      context.fillStyle = "rgba(50,31,18,0.065)";
-      context.fillRect(0, y, 1536, 1);
-    }
-    for (let i = 0; i < 2000; i++) {
-      const y = random() * 1024;
-      const phase = random() * Math.PI * 2;
-      const amplitude = 1.2 + random() * 6;
-      context.beginPath();
-      context.strokeStyle = random() > 0.42 ? palette.dark : palette.light;
-      context.globalAlpha = 0.018 + random() * 0.105;
-      context.lineWidth = 0.3 + random() * 1.15;
-      for (let x = 0; x <= 1536; x += 24) {
-        const bend =
-          Math.sin(x / 210 + phase) * amplitude +
-          Math.sin(x / 63 + phase) * 0.6;
-        if (x === 0) context.moveTo(x, y + bend);
-        else context.lineTo(x, y + bend);
+  }
+
+  private makeWoodTexture(theme: Theme): THREE.CanvasTexture {
+    const width = 2048,
+      height = 1280;
+    const ctx = this.surface(width, height);
+    const random = this.grainRandom(47021);
+    const base =
+      theme === "walnut"
+        ? [116, 76, 54]
+        : theme === "ivory"
+          ? [220, 211, 188]
+          : [176, 126, 84];
+    const image = ctx.createImageData(width, height);
+    // Multiple bands share a slowly bending growth pattern within each stave.
+    const plankHeight = height / 8;
+    for (let plank = 0; plank < 8; plank++) {
+      const phase = random() * 14,
+        tint = random() * 22 - 11,
+        knot = random() * width;
+      const grain = Float32Array.from(
+        { length: 1024 },
+        () => random() * 15 - 7.5,
+      );
+      for (let x = 0; x < width; x++) {
+        const wave =
+          6 * Math.sin(x / 253 + phase) + 1.3 * Math.sin(x / 75 + phase);
+        const swell = 36 * Math.exp(-(((x - knot) / 289) ** 2));
+        for (let row = 0; row < plankHeight; row++) {
+          const y = plank * plankHeight + row;
+          const v = row + wave + 25 + swell * Math.sin(row / 36 + phase);
+          const ring = Math.sin(v * 0.46 + Math.sin(v * 0.19) * 2.4);
+          const fibre = grain[Math.floor(v * 3) + 128];
+          const seam = row === 0 ? -47 : row === 1 ? 12 : 0;
+          const light =
+            (tint +
+              7 * ring +
+              4 * Math.sin(v * 0.18) +
+              fibre +
+              random() * 13 -
+              6.5 +
+              seam) *
+            (theme === "ivory" ? 0.57 : 1);
+          const offset = (y * width + x) * 4;
+          for (let c = 0; c < 3; c++) image.data[offset + c] = base[c] + light;
+          image.data[offset + 3] = 255;
+        }
       }
-      context.stroke();
     }
-    context.globalAlpha = 1;
-    const texture = new THREE.CanvasTexture(canvas);
+    ctx.putImageData(image, 0, 0);
+    for (let i = 0; i < 370; i++) {
+      const x = random() * width,
+        y = random() * height;
+      ctx.strokeStyle = random() > 0.55 ? "#fff5cd35" : "#46270b30";
+      ctx.lineWidth = 0.25 + random() * 0.7;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + random() * 48, y + (random() - 0.5) * 24);
+      ctx.stroke();
+    }
+    const texture = new THREE.CanvasTexture(ctx.canvas);
     texture.colorSpace = THREE.SRGBColorSpace;
-    texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
-    texture.repeat.set(this.table.scale.x / 20.2, this.table.scale.z / 9.8);
-    texture.offset.set(0.5, 0.5);
     texture.anisotropy = Math.min(
       8,
       this.renderer.capabilities.getMaxAnisotropy(),

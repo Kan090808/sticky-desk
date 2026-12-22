@@ -7,6 +7,12 @@ export interface DeskPosition {
   y: number;
 }
 export type DeskLayout = Record<DeskObject, DeskPosition>;
+export interface DeskPose {
+  position: [number, number, number];
+  /** Unit quaternion in xyzw order. */
+  rotation: [number, number, number, number];
+  fallen: boolean;
+}
 
 export interface Note {
   id: string;
@@ -23,5 +29,9 @@ export interface Note {
 
 export interface Board {
   notes: Note[];
-  settings: { theme: Theme; layout: DeskLayout };
+  settings: {
+    theme: Theme;
+    layout: DeskLayout;
+    poses?: Record<string, DeskPose>;
+  };
 }

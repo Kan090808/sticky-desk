@@ -99,6 +99,30 @@ function validateNote(payload, creating = false) {
   }
 }
 
+function validatePose(pose) {
+  validateObject(pose, { position: true, rotation: true, fallen: true });
+  const { position, rotation, fallen } = pose;
+  if (
+    !Array.isArray(position) ||
+    position.length !== 3 ||
+    !position.every(Number.isFinite) ||
+    !Array.isArray(rotation) ||
+    rotation.length !== 4 ||
+    !rotation.every(Number.isFinite) ||
+    Math.abs(Math.hypot(...rotation) - 1) > 0.001 ||
+    typeof fallen !== "boolean"
+  ) {
+    throw new StoreError(
+      "A pose needs a finite position, unit quaternion and boolean fallen flag.",
+    );
+  }
+}
+
+// Keep the CLI's normalized coordinates in sync with the world-space paper bounds.
+function normalized(value, halfExtent) {
+  return Math.min(1, Math.max(0, (value + halfExtent) / (2 * halfExtent)));
+}
+
 function validateSettings(payload) {
   validateObject(payload, SETTINGS_FIELDS);
   if (Object.keys(payload).length === 0) {
@@ -163,6 +187,10 @@ export function createStore({
       theme TEXT NOT NULL CHECK (theme IN ('oak', 'walnut', 'ivory'))
     );
     INSERT OR IGNORE INTO settings (id, theme) VALUES (1, 'oak');
+    CREATE TABLE IF NOT EXISTS desk_poses (
+      id TEXT PRIMARY KEY,
+      pose TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS desk_objects (
       name TEXT PRIMARY KEY CHECK (name IN ('folder', 'trash', 'lamp', 'stationery')),
       x REAL NOT NULL CHECK (x >= 0 AND x <= 1),
@@ -206,6 +234,14 @@ export function createStore({
   const readSettings = db.prepare("SELECT theme FROM settings WHERE id = 1");
   const setTheme = db.prepare("UPDATE settings SET theme = ? WHERE id = 1");
   const readLayout = db.prepare("SELECT name, x, y FROM desk_objects");
+  const readPoses = db.prepare("SELECT id, pose FROM desk_poses");
+  const removePose = db.prepare("DELETE FROM desk_poses WHERE id = ?");
+  const savePose = db.prepare(
+    "INSERT INTO desk_poses (id, pose) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET pose = excluded.pose",
+  );
+  const placePaper = db.prepare(
+    "UPDATE notes SET x = ?, y = ? WHERE id = ? AND location = 'desk'",
+  );
   const setPosition = db.prepare(
     "UPDATE desk_objects SET x = ?, y = ? WHERE name = ?",
   );
@@ -247,7 +283,14 @@ export function createStore({
     for (const { name, x, y } of readLayout.all()) {
       layout[name] = { x, y };
     }
-    return { ...readSettings.get(), layout };
+    const settings = { ...readSettings.get(), layout };
+    const poses = readPoses.all();
+    if (poses.length) {
+      settings.poses = Object.fromEntries(
+        poses.map(({ id, pose }) => [id, JSON.parse(pose)]),
+      );
+    }
+    return settings;
   }
 
   const store = {
@@ -308,6 +351,11 @@ export function createStore({
         const fields = Object.keys(patch);
         const values = Object.values(patch);
         if (
+          fields.some((key) => ["location", "x", "y", "rotation"].includes(key))
+        ) {
+          removePose.run(id);
+        }
+        if (
           Object.hasOwn(patch, "location") &&
           patch.location !== current.location
         ) {
@@ -335,9 +383,37 @@ export function createStore({
         if (Object.hasOwn(payload, "layout")) {
           for (const [name, { x, y }] of Object.entries(payload.layout)) {
             setPosition.run(x, y, name);
+            removePose.run(name);
           }
         }
         return readCompleteSettings();
+      });
+    },
+    updatePoses(payload) {
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+        throw new StoreError("Expected an object mapping desk IDs to poses.");
+      }
+      const entries = Object.entries(payload);
+      if (!entries.length) throw new StoreError("Provide at least one pose.");
+      for (const [, pose] of entries) validatePose(pose);
+      return transaction(() => {
+        pruneExpired();
+        const applied = [];
+        for (const [id, pose] of entries) {
+          if (!Object.hasOwn(DESK_OBJECTS, id)) {
+            const [x, , z] = pose.position;
+            // A paper may have been filed or discarded while the simulation settled.
+            const result = placePaper.run(
+              normalized(x, 9.4),
+              normalized(z, 5.15),
+              id,
+            );
+            if (!result.changes) continue;
+          }
+          savePose.run(id, JSON.stringify(pose));
+          applied.push([id, pose]);
+        }
+        return Object.fromEntries(applied);
       });
     },
     getBoard() {

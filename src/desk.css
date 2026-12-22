@@ -8,7 +8,6 @@
 }
 
 .desk-webgl,
-.desk-css3d,
 .desk-label-layer {
   position: absolute;
   inset: 0;
@@ -19,10 +18,6 @@
 .desk-webgl {
   z-index: 0;
 }
-.desk-css3d {
-  /* Papers render above WebGL props; their hit targets must follow that order. */
-  z-index: 3;
-}
 .desk-label-layer {
   z-index: 2;
 }
@@ -32,8 +27,10 @@
   width: 320px;
   height: 270px;
   pointer-events: auto;
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
+  position: absolute;
+  opacity: 0;
+  transform-origin: center;
+  touch-action: none;
 }
 
 /* Transparent, keyboard-accessible hit areas track actual world-space objects. */
@@ -78,9 +75,11 @@
   -webkit-user-select: none;
 }
 
-.desk-container-button.is-dragging,
-.desk-object-lamp.is-dragging,
 .desk-object-create.is-dragging {
+  cursor: grabbing;
+}
+.desk-container-button.is-dragging,
+.desk-object-lamp.is-dragging {
   cursor: grabbing;
   outline: 2px solid rgb(245 222 151 / 75%);
   outline-offset: 2px;

@@ -8,10 +8,11 @@
     "dev": "node scripts/dev.mjs",
     "build": "tsc --noEmit && vite build",
     "start": "node server/index.mjs",
-    "test": "node --test server/*.test.mjs",
+    "test": "node --experimental-strip-types --test server/*.test.mjs tests/*.test.mjs",
     "board": "node scripts/board.mjs"
   },
   "dependencies": {
+    "@dimforge/rapier3d-compat": "^0.21.0",
     "@fontsource/dm-sans": "^5.2.6",
     "@fontsource/ibm-plex-mono": "^5.2.6",
     "@fontsource/lxgw-wenkai-tc": "^5.2.5",

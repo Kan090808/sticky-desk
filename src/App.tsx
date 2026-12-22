@@ -6,6 +6,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { OpenFolder } from "./OpenFolder";
 import { createPortal } from "react-dom";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
@@ -14,6 +15,8 @@ import {
   Check,
   CheckCheck,
   CircleHelp,
+  Eye,
+  PenLine,
   Folder,
   GripHorizontal,
   HardDrive,
@@ -24,12 +27,11 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import "./editor.css";
 import { DeskScene, type DeskLighting } from "./desk";
 import type {
   Board,
-  DeskLayout,
-  DeskObject,
-  DeskPosition,
+  DeskPose,
   Location,
   Note,
   NoteColor,
@@ -49,12 +51,6 @@ const themes: { value: Theme; name: string; subtitle: string }[] = [
   { value: "walnut", name: "沉靜深木", subtitle: "Dark walnut" },
   { value: "ivory", name: "柔白桌面", subtitle: "Soft ivory" },
 ];
-const timestampFormat = new Intl.DateTimeFormat("zh-TW", {
-  month: "long",
-  day: "numeric",
-  hour: "2-digit",
-  minute: "2-digit",
-});
 const collectionDateFormat = new Intl.DateTimeFormat("zh-TW", {
   month: "short",
   day: "numeric",
@@ -116,7 +112,8 @@ function Editor({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [discard, setDiscard] = useState(false);
-  const [tab, setTab] = useState<"write" | "preview">("write");
+  const [preview, setPreview] = useState(false);
+  const writing = useRef<HTMLTextAreaElement>(null);
   const dirty =
     content !== (note?.content ?? "") || color !== (note?.color ?? "cream");
   const close = () => {
@@ -140,109 +137,123 @@ function Editor({
     }
   };
   useEffect(() => {
-    dialog.current?.showModal();
+    const sheet = dialog.current!;
+    sheet.showModal();
+    const source =
+      note?.location === "desk"
+        ? document.querySelector<HTMLElement>(
+            `[data-note-id="${CSS.escape(note.id)}"]`,
+          )
+        : !note
+          ? document.querySelector<HTMLElement>(".desk-object-create")
+          : null;
+    if (
+      source &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      const from = source.getBoundingClientRect();
+      const to = sheet.getBoundingClientRect();
+      const x = from.left + from.width / 2 - (to.left + to.width / 2);
+      const y = from.top + from.height / 2 - (to.top + to.height / 2);
+      sheet.animate(
+        [
+          {
+            transform: `translate(${x}px, ${y}px) scale(${from.width / to.width}) rotate(${-(note?.rotation ?? 0)}deg)`,
+          },
+          { transform: "none" },
+        ],
+        { duration: 260, easing: "cubic-bezier(.2,.75,.2,1)" },
+      );
+    }
+    return () => sheet.close();
   }, []);
+  useEffect(() => {
+    if (!preview && !discard) writing.current?.focus();
+  }, [preview, discard]);
   return (
     <dialog
       ref={dialog}
-      className="editor-dialog"
-      aria-labelledby="editor-title"
+      className={`held-paper tone-${color}`}
+      aria-label={note ? "編輯便條紙" : "新增便條紙"}
       onCancel={(event) => {
         event.preventDefault();
-        close();
+        if (discard) setDiscard(false);
+        else close();
       }}
       onKeyDown={(event) => {
-        if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+        if (
+          !discard &&
+          !event.nativeEvent.isComposing &&
+          (event.metaKey || event.ctrlKey) &&
+          event.key === "Enter"
+        ) {
           event.preventDefault();
           void save();
         }
       }}
     >
-      <div className="editor-header">
-        <div>
-          <span className="eyebrow">A NOTE TO REMEMBER</span>
-          <h2 id="editor-title">{note ? "留在紙上的想法" : "寫下一點想法"}</h2>
-        </div>
-        <button
-          className="icon-button"
-          onClick={close}
-          aria-label="關閉編輯器"
-          disabled={saving}
-        >
-          <X size={20} />
-        </button>
-      </div>
-      <div className="editor-tools">
-        <div className="paper-colors" aria-label="便條紙顏色">
-          {colors.map((item) => (
-            <button
-              key={item.value}
-              className={`tone-button tone-${item.value}`}
-              title={item.name}
-              aria-label={item.name}
-              aria-pressed={color === item.value}
-              onClick={() => setColor(item.value)}
-              disabled={saving}
-            >
-              {color === item.value && <Check size={15} />}
-            </button>
-          ))}
-        </div>
-        <span className="markdown-badge">Markdown 支援</span>
-      </div>
-      <div className="editor-tabs">
-        <button aria-pressed={tab === "write"} onClick={() => setTab("write")}>
-          編輯
-        </button>
-        <button
-          aria-pressed={tab === "preview"}
-          onClick={() => setTab("preview")}
-        >
-          預覽
-        </button>
-      </div>
-      <div className={`editor-body editor-tab-${tab}`}>
-        <div className="editor-writing">
-          <span className="field-caption">把想法寫下來，不必太正式。</span>
-          <textarea
-            aria-label="便條紙內容"
-            value={content}
-            onChange={(event) => setContent(event.target.value)}
+      <div className="held-paper-face" hidden={discard}>
+        <div className="held-paper-strip">
+          <div className="paper-colors" role="group" aria-label="便條紙顏色">
+            {colors.map((item) => (
+              <button
+                key={item.value}
+                className={`tone-button tone-${item.value}`}
+                title={item.name}
+                aria-label={item.name}
+                aria-pressed={color === item.value}
+                onClick={() => setColor(item.value)}
+                disabled={saving}
+              >
+                {color === item.value && <Check size={15} />}
+              </button>
+            ))}
+          </div>
+          <button
+            className="held-paper-toggle"
+            aria-label="Markdown 預覽"
+            aria-pressed={preview}
+            onClick={() => setPreview(!preview)}
+          >
+            {preview ? <PenLine size={16} /> : <Eye size={16} />}
+            {preview ? "編輯" : "MD 預覽"}
+          </button>
+          <button
+            className="held-paper-close"
+            onClick={close}
+            aria-label="關閉編輯器"
             disabled={saving}
-            placeholder={
-              "今天手邊的事…\n\n- 接下來要做什麼\n- 有什麼想留給明天的自己？"
-            }
-            autoFocus
-            spellCheck={false}
-          />
+          >
+            <X size={19} />
+          </button>
         </div>
-        <div className={`editor-reading tone-${color}`}>
-          <span className="field-caption">紙上的樣子</span>
-          {content ? (
+        <textarea
+          ref={writing}
+          hidden={preview}
+          aria-label="便條紙內容"
+          value={content}
+          onChange={(event) => setContent(event.target.value)}
+          disabled={saving}
+          autoFocus
+          spellCheck={false}
+        />
+        {preview && (
+          <div
+            className="held-paper-preview"
+            tabIndex={0}
+            aria-label="排版後的便條紙"
+          >
             <Markdown content={content} />
-          ) : (
-            <p className="preview-placeholder">
-              留白也很好。
-              <br />
-              想好了，再慢慢寫下來。
-            </p>
-          )}
-        </div>
-      </div>
-      {error && (
-        <p role="alert" className="editor-error">
-          {error}
-        </p>
-      )}
-      <div className="editor-footer">
-        <span>
-          {note
-            ? timestampFormat.format(new Date(note.updatedAt)) + " 更新"
-            : "只存在你的這台電腦"}
-          <kbd>⌘ / Ctrl + Enter</kbd>
-        </span>
+          </div>
+        )}
+        {error && (
+          <p role="alert" className="held-paper-error">
+            {error}
+          </p>
+        )}
         <button
-          className="primary-button"
+          className="held-paper-save"
+          title="⌘ / Ctrl + Enter"
           onClick={() => void save()}
           disabled={saving}
         >
@@ -262,7 +273,11 @@ function Editor({
         >
           <p>這張紙條還有未儲存的內容。</p>
           <div>
-            <button className="text-button" onClick={() => setDiscard(false)}>
+            <button
+              className="text-button"
+              autoFocus
+              onClick={() => setDiscard(false)}
+            >
               繼續編輯
             </button>
             <button className="danger-button" onClick={onClose}>
@@ -306,21 +321,13 @@ export default function App() {
   const noteElements = useRef(new Map<string, HTMLElement>());
   const suppressOpenUntil = useRef(0);
   const objectDragging = useRef(false);
-  const savedLayout = useRef<DeskLayout | null>(null);
-  const layoutWrites = useRef<Promise<void> | null>(null);
-  const layoutVersions = useRef<Record<DeskObject, number>>({
-    folder: 0,
-    trash: 0,
-    lamp: 0,
-    stationery: 0,
-  });
+  const poseWrites = useRef(Promise.resolve());
   const gesture = useRef<{
     note: Note;
     pointerId: number;
     startX: number;
     startY: number;
-    offsetX: number;
-    offsetY: number;
+
     moved: boolean;
   } | null>(null);
 
@@ -340,7 +347,6 @@ export default function App() {
         !objectDragging.current &&
         !editingRef.current
       ) {
-        savedLayout.current = next.settings.layout;
         setBoard(next);
       }
       setConnectionError("");
@@ -374,71 +380,39 @@ export default function App() {
     };
   }, [refresh]);
 
-  const moveObject = useCallback(
-    (object: DeskObject, position: DeskPosition) => {
-      const snapshot = boardRef.current;
-      if (!snapshot) return;
-      const version = ++layoutVersions.current[object];
-      pendingWrites.current++;
-      mutationVersion.current++;
-      setSaving((n) => n + 1);
-      setBoard(
-        (current) =>
-          current && {
-            ...current,
-            settings: {
-              ...current.settings,
-              layout: { ...current.settings.layout, [object]: position },
+  const savePoses = useCallback((poses: Record<string, DeskPose>) => {
+    pendingWrites.current++;
+    mutationVersion.current++;
+    setSaving((n) => n + 1);
+    poseWrites.current = poseWrites.current.then(async () => {
+      try {
+        const saved = await request<Record<string, DeskPose>>("/api/poses", {
+          method: "PATCH",
+          body: JSON.stringify(poses),
+        });
+        setBoard(
+          (current) =>
+            current && {
+              ...current,
+              settings: {
+                ...current.settings,
+                poses: { ...current.settings.poses, ...saved },
+              },
             },
-          },
-      );
-      // Serialize drops without replacing newer optimistic positions with old replies.
-      layoutWrites.current = (layoutWrites.current ?? Promise.resolve()).then(
-        async () => {
-          try {
-            const settings = await request<Board["settings"]>("/api/settings", {
-              method: "PATCH",
-              body: JSON.stringify({ layout: { [object]: position } }),
-            });
-            savedLayout.current = {
-              ...(savedLayout.current ?? snapshot.settings.layout),
-              [object]: settings.layout[object],
-            };
-          } catch (err) {
-            if (version === layoutVersions.current[object]) {
-              const restored =
-                savedLayout.current?.[object] ??
-                snapshot.settings.layout[object];
-              setBoard(
-                (current) =>
-                  current && {
-                    ...current,
-                    settings: {
-                      ...current.settings,
-                      layout: {
-                        ...current.settings.layout,
-                        [object]: restored,
-                      },
-                    },
-                  },
-              );
-              setNotice({
-                text:
-                  err instanceof Error
-                    ? `物件位置未儲存：${err.message}`
-                    : "物件位置未儲存，已回到上次儲存的位置。",
-                error: true,
-              });
-            }
-          } finally {
-            pendingWrites.current--;
-            setSaving((n) => n - 1);
-          }
-        },
-      );
-    },
-    [],
-  );
+        );
+        scene.current?.confirmPoses(saved, poses);
+      } catch (err) {
+        scene.current?.rollback(poses);
+        setNotice({
+          text: err instanceof Error ? err.message : "位置未儲存，已還原。",
+          error: true,
+        });
+      } finally {
+        pendingWrites.current--;
+        setSaving((n) => n - 1);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     if (!host.current) return;
@@ -449,9 +423,30 @@ export default function App() {
         onCreateNote: () => {
           if (boardRef.current) setEditor({ note: null });
         },
+        onPlaceBlank: async ({ x, y }) => {
+          pendingWrites.current++;
+          mutationVersion.current++;
+          setSaving((n) => n + 1);
+          try {
+            const note = await request<Note>("/api/notes", {
+              method: "POST",
+              body: JSON.stringify({ content: "", color: "cream", x, y }),
+            });
+            mergeNote(note);
+            return note.id;
+          } catch (err) {
+            setNotice({
+              text: err instanceof Error ? err.message : "無法儲存空白紙條。",
+              error: true,
+            });
+          } finally {
+            pendingWrites.current--;
+            setSaving((n) => n - 1);
+          }
+        },
         onToggleLamp: () =>
           setLighting((current) => ({ ...current, lampOn: !current.lampOn })),
-        onMoveObject: moveObject,
+        savePoses,
         onObjectDragChange: (dragging) => {
           objectDragging.current = dragging;
           if (dragging) mutationVersion.current++;
@@ -469,7 +464,7 @@ export default function App() {
       scene.current?.dispose();
       scene.current = null;
     };
-  }, [openContainer, moveObject]);
+  }, [openContainer, savePoses]);
 
   const deskNotes =
     board?.notes.filter((note) => note.location === "desk") ?? [];
@@ -483,9 +478,9 @@ export default function App() {
   }
   useEffect(() => {
     if (!board || !sceneReady) return;
-    scene.current?.syncNotes(board.notes, noteElements.current);
+    scene.current?.sync(board, noteElements.current);
     scene.current?.setTheme(board.settings.theme);
-    scene.current?.setLayout(board.settings.layout);
+
     const active = new Set(
       board.notes
         .filter((note) => note.location === "desk")
@@ -494,6 +489,13 @@ export default function App() {
     for (const id of noteElements.current.keys())
       if (!active.has(id)) noteElements.current.delete(id);
   }, [board, sceneReady]);
+
+  useEffect(() => {
+    scene.current?.setForeground(
+      editor?.note?.location === "desk" ? editor.note.id : null,
+      container === "folder",
+    );
+  }, [editor, container, sceneReady]);
 
   useEffect(() => {
     if (sceneReady) scene.current?.setLighting(lighting);
@@ -591,6 +593,14 @@ export default function App() {
         method: "PATCH",
         body: JSON.stringify(patch),
       });
+      if (patch.location) {
+        setBoard((current) => {
+          if (!current) return current;
+          const poses = { ...current.settings.poses };
+          delete poses[id];
+          return { ...current, settings: { ...current.settings, poses } };
+        });
+      }
       mergeNote(next);
       return next;
     } catch (err) {
@@ -682,17 +692,19 @@ export default function App() {
       (event.target as HTMLElement).closest("a, button, input")
     )
       return;
-    const point = scene.current?.screenToDesk(event.clientX, event.clientY);
-    if (!point) return;
+    if (
+      gesture.current ||
+      !scene.current?.grab(note.id, event.clientX, event.clientY)
+    )
+      return;
     event.currentTarget.setPointerCapture(event.pointerId);
-    scene.current?.setNoteInteraction(note.id);
+
     gesture.current = {
       note,
       pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
-      offsetX: point.x - note.x,
-      offsetY: point.y - note.y,
+
       moved: false,
     };
   };
@@ -710,22 +722,8 @@ export default function App() {
     if (!current.moved) {
       current.moved = true;
       setDraggingId(current.note.id);
-      scene.current?.setNoteInteraction(current.note.id, true);
     }
-    const point = scene.current?.screenToDesk(event.clientX, event.clientY);
-    if (point) {
-      const x = point.x - current.offsetX;
-      const y = point.y - current.offsetY;
-      setBoard(
-        (value) =>
-          value && {
-            ...value,
-            notes: value.notes.map((note) =>
-              note.id === current.note.id ? { ...note, x, y } : note,
-            ),
-          },
-      );
-    }
+    scene.current?.dragPaper(current.note.id, event.clientX, event.clientY);
     const target =
       scene.current?.getDropTarget(event.clientX, event.clientY) ?? null;
     setDropTarget(target);
@@ -738,7 +736,7 @@ export default function App() {
     setDraggingId(null);
     setDropTarget(null);
     scene.current?.setDropHighlight(null);
-    scene.current?.setNoteInteraction(null);
+    scene.current?.releasePaper(cancel);
     if (event.currentTarget.hasPointerCapture(event.pointerId))
       event.currentTarget.releasePointerCapture(event.pointerId);
     if (!current.moved) return;
@@ -749,25 +747,8 @@ export default function App() {
     }
     const target =
       scene.current?.getDropTarget(event.clientX, event.clientY) ?? null;
-    const point = scene.current?.screenToDesk(event.clientX, event.clientY);
-    const patch: Partial<Note> = target
-      ? { location: target, x: current.note.x, y: current.note.y }
-      : {
-          x: Math.max(
-            0,
-            Math.min(
-              1,
-              (point?.x ?? current.note.x + current.offsetX) - current.offsetX,
-            ),
-          ),
-          y: Math.max(
-            0,
-            Math.min(
-              1,
-              (point?.y ?? current.note.y + current.offsetY) - current.offsetY,
-            ),
-          ),
-        };
+    if (!target) return;
+    const patch: Partial<Note> = { location: target };
     setBoard(
       (value) =>
         value && {
@@ -963,15 +944,20 @@ export default function App() {
                 </button>
               </div>
               <p>
-                <strong>點擊紙疊與鉛筆</strong>寫張新便條，也可以按 N。
+                <strong>拖曳紙疊</strong>
+                撕下一張，放在桌上後雙擊書寫。點一下紙疊或按 N 可直接書寫。
+              </p>
+              <p>
+                <strong>按住 V</strong>{" "}
+                暫時看穿桌上物件，放開即恢復。物件推到畫面邊緣會停在桌上，翻倒的垃圾桶可雙擊扶正。
               </p>
               <p>
                 <strong>房間燈與桌燈可獨立開關</strong>
                 拖曳燈頭時，照射方向跟著畫面上的拖曳方向移動；點燈座開關，工具列也可獨立控制兩種燈。
               </p>
               <p>
-                <strong>拖曳紙疊與筆、文件夾、垃圾桶或燈座</strong>
-                搬到想要的位置，會自動儲存並在下次開啟還原；點一下仍是新增、開啟清單或切換桌燈。
+                <strong>拖曳鉛筆或按住 Shift 拖紙疊，可搬動整組文具</strong>
+                文件夾、垃圾桶和燈座也能直接拖動，放穩後會自動儲存位置。
               </p>
               <p>
                 <strong>拖曳紙條</strong>自由擺放，位置的意義由你決定。
@@ -1008,7 +994,20 @@ export default function App() {
           </button>
         </div>
       )}
-      {container && (
+      {container === "folder" && (
+        <OpenFolder
+          drawer={drawer}
+          notes={collectionNotes}
+          search={search}
+          saving={saving > 0}
+          onSearch={setSearch}
+          onClose={() => setContainer(null)}
+          onEdit={(note) => setEditor({ note })}
+          onRestore={(note) => void moveNote(note, "desk")}
+          preview={(note) => <Markdown content={note.content} />}
+        />
+      )}
+      {container === "trash" && (
         <>
           <button
             className="drawer-backdrop"
@@ -1025,11 +1024,7 @@ export default function App() {
           >
             <div className="collection-header">
               <span className="collection-symbol">
-                {container === "folder" ? (
-                  <Folder size={27} strokeWidth={1.2} />
-                ) : (
-                  <Trash2 size={27} strokeWidth={1.2} />
-                )}
+                <Trash2 size={27} strokeWidth={1.2} />
               </span>
               <button
                 className="icon-button"
@@ -1038,19 +1033,9 @@ export default function App() {
               >
                 <X size={21} />
               </button>
-              <span className="eyebrow">
-                {container === "folder"
-                  ? "SAVED FOR ANOTHER DAY"
-                  : "A LITTLE ROOM TO CHANGE YOUR MIND"}
-              </span>
-              <h2 id="collection-title">
-                {container === "folder" ? "收好的紙條" : "暫時放下的事"}
-              </h2>
-              <p>
-                {container === "folder"
-                  ? "不是結束，只是留給之後的自己。"
-                  : "丟入後保留 30 天，期間隨時可以取回。"}
-              </p>
+              <span className="eyebrow">A LITTLE ROOM TO CHANGE YOUR MIND</span>
+              <h2 id="collection-title">暫時放下的事</h2>
+              <p>丟入後保留 30 天，期間隨時可以取回。</p>
             </div>
             <label className="collection-search">
               <Search size={17} />
@@ -1118,33 +1103,19 @@ export default function App() {
               })}
               {!collectionNotes.length && (
                 <div className="empty-collection">
-                  {container === "folder" ? (
-                    <Folder size={35} strokeWidth={1} />
-                  ) : (
-                    <Trash2 size={35} strokeWidth={1} />
-                  )}
-                  <p>
-                    {search
-                      ? "還沒找到這段文字"
-                      : container === "folder"
-                        ? "想保留的，就收在這裡。"
-                        : "這裡目前空空的。"}
-                  </p>
+                  <Trash2 size={35} strokeWidth={1} />
+                  <p>{search ? "還沒找到這段文字" : "這裡目前空空的。"}</p>
                   <span>
                     {search
                       ? "試試另一個關鍵字。"
-                      : container === "folder"
-                        ? "把桌上的便條紙拖進文件夾，之後隨時回來找。"
-                        : "不需要的紙條可以拖進垃圾桶。"}
+                      : "不需要的紙條可以拖進垃圾桶。"}
                   </span>
                 </div>
               )}
             </div>
             <footer className="collection-footer">
               <HardDrive size={14} />
-              {container === "folder"
-                ? "只保留在這台電腦，不會上傳雲端"
-                : "到期資料會在程式啟動與運作時清除"}
+              到期資料會在程式啟動與運作時清除
             </footer>
           </aside>
         </>

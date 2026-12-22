@@ -477,3 +477,113 @@ test("content accepts empty text and the exact UTF-8 size limit, rejecting large
   invalid(() => store.updateNote(note.id, { content: `${limitText}紙` }));
   assert.equal(store.getNote(note.id).content, limitText);
 });
+
+const upright = {
+  position: [4.7, 0.2, 0],
+  rotation: [0, 0, 0, 1],
+  fallen: false,
+};
+const fallen = {
+  position: [-12, -4, 9],
+  rotation: [0.6, 0, 0, 0.8],
+  fallen: true,
+};
+
+test("3D placements survive reopening and synchronize only desk note coordinates", (t) => {
+  const { open, advance } = fixture(t);
+  const original = open();
+  const note = original.createNote({ content: "paper" });
+  advance(1);
+  const patch = { lamp: upright, trash: fallen, [note.id]: upright };
+  assert.deepEqual(original.updatePoses(patch), patch);
+  original.close();
+
+  const store = open();
+  assert.deepEqual(store.getBoard().settings.poses, patch);
+  const moved = store.getNote(note.id);
+  assert.ok(Math.abs(moved.x - 0.75) < 1e-9);
+  assert.equal(moved.y, 0.5);
+  assert.equal(moved.updatedAt, note.updatedAt);
+  const edited = store.updateNote(note.id, { content: "modified" });
+  store.updateSettings({ theme: "walnut" });
+  assert.deepEqual(store.getSettings().poses, patch);
+  store.updatePoses({ [note.id]: fallen });
+  assert.deepEqual(store.getNote(note.id), {
+    ...edited,
+    x: 0,
+    y: 1,
+  });
+  store.updateSettings({ layout: { lamp: { x: 1, y: 1 } } });
+  store.updateNote(note.id, { x: 0.25 });
+  assert.deepEqual(store.getSettings().poses, { trash: fallen });
+});
+
+test("stale pose batches skip stored and missing papers without changing retention", (t) => {
+  const { open, advance } = fixture(t);
+  const store = open();
+  const id = store.createNote({ content: "paper" }).id;
+  for (const location of ["folder", "trash"]) {
+    store.updatePoses({ [id]: fallen });
+    const stored = store.updateNote(id, { location });
+    advance(1000);
+    assert.deepEqual(
+      store.updatePoses({ [id]: upright, missing: fallen, trash: upright }),
+      { trash: upright },
+    );
+    assert.deepEqual(store.getNote(id), stored);
+    assert.deepEqual(store.getSettings().poses, { trash: upright });
+    store.updateNote(id, { location: "desk" });
+    assert.deepEqual(store.getSettings().poses, { trash: upright });
+  }
+});
+
+test("invalid pose batches leave both world poses and normalized coordinates intact", (t) => {
+  const store = fixture(t).open();
+  const id = store.createNote({ content: "paper" }).id;
+  store.updatePoses({ lamp: upright });
+  const saved = store.getBoard();
+  for (const pose of [
+    null,
+    {},
+    [],
+    { ...upright, fallen: 1 },
+    { ...upright, velocity: [0, 0, 0] },
+    { ...upright, rotation: [0, 0, 0] },
+    { ...upright, rotation: [0, 0, 0, 0] },
+    { ...upright, rotation: [Number.NaN, 0, 0, 1] },
+    { ...upright, position: [0, Infinity, 1] },
+    { ...upright, position: [0, 1] },
+  ]) {
+    invalid(() => store.updatePoses({ [id]: fallen, lamp: pose }));
+    assert.deepEqual(store.getBoard(), saved);
+  }
+  for (const payload of [null, "x", [], {}])
+    invalid(() => store.updatePoses(payload));
+});
+
+test("HTTP pose patch accepts JSON on loopback and is visible on next board read", async (t) => {
+  const { createApp } = await import("./index.mjs");
+  const store = fixture(t).open();
+  const server = createApp({ store }).listen(0, "127.0.0.1");
+  await new Promise((resolve, reject) =>
+    server.once("listening", resolve).once("error", reject),
+  );
+  try {
+    const base = `http://127.0.0.1:${server.address().port}/api`;
+    const patch = async (body) =>
+      fetch(base + "/poses", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const saved = { lamp: upright, trash: fallen };
+    assert.deepEqual(await (await patch(saved)).json(), saved);
+    assert.equal((await patch({ lamp: null })).status, 400);
+    assert.deepEqual(
+      (await (await fetch(base + "/board")).json()).settings.poses,
+      saved,
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
